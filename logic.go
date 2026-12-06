@@ -1,0 +1,614 @@
+package main
+
+// Portable (non-GUI) part of the launcher: release lookup, version compare,
+// download, safe zip extraction, game-dir.txt handling.
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultRepo = "gamingwithhomie/larp"
+	userAgent   = "LarpLauncher/1.0"
+	larpDirName = "Larp"
+)
+
+var apiBase = "https://api.github.com"
+
+// ---------------------------------------------------------------- config
+
+// Config is optional (launcher.json next to the exe). Everything has a default.
+type Config struct {
+	Repo        string `json:"repo"`
+	FullAsset   string `json:"fullAsset"`   // regex matched against asset names
+	UpdateAsset string `json:"updateAsset"` // regex matched against asset names
+}
+
+func loadConfig(exeDir string) Config {
+	c := Config{Repo: defaultRepo}
+	if b, err := os.ReadFile(filepath.Join(exeDir, "launcher.json")); err == nil {
+		_ = json.Unmarshal(b, &c)
+	}
+	if strings.TrimSpace(c.Repo) == "" {
+		c.Repo = defaultRepo
+	}
+	return c
+}
+
+// ---------------------------------------------------------------- versions
+
+type Version [3]int
+
+var verRe = regexp.MustCompile(`^[vV]?(\d{1,3})\.(\d{1,4})\.(\d{1,4})(?:[-+].*)?$`)
+
+func parseVersion(s string) (Version, bool) {
+	m := verRe.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return Version{}, false
+	}
+	var v Version
+	for i := 0; i < 3; i++ {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	return v, true
+}
+
+func (v Version) Less(o Version) bool {
+	for i := 0; i < 3; i++ {
+		if v[i] != o[i] {
+			return v[i] < o[i]
+		}
+	}
+	return false
+}
+
+func (v Version) String() string { return fmt.Sprintf("v%d.%d.%d", v[0], v[1], v[2]) }
+
+// ---------------------------------------------------------------- BUILD.txt
+
+type BuildInfo struct {
+	Title      string // first line, e.g. "LARP v1.1.11 - Windows (NVIDIA) [Stable]"
+	Version    Version
+	HasVersion bool
+	Commit     string
+	Shader     string // e.g. "NONE (0 shader files modified)"
+}
+
+var (
+	buildVerRe = regexp.MustCompile(`(?i)\bLARP\s+v?(\d+\.\d+\.\d+)`)
+	commitRe   = regexp.MustCompile(`(?i)@\s*([0-9a-f]{7,40})\b`)
+)
+
+func parseBuild(text string) BuildInfo {
+	text = strings.TrimPrefix(text, "\ufeff")
+	var b BuildInfo
+	for _, ln := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		if b.Title == "" {
+			b.Title = ln
+			if m := buildVerRe.FindStringSubmatch(ln); m != nil {
+				b.Version, b.HasVersion = parseVersion(m[1])
+			}
+			continue
+		}
+		low := strings.ToLower(ln)
+		switch {
+		case strings.HasPrefix(low, "branch:"):
+			if m := commitRe.FindStringSubmatch(ln); m != nil {
+				b.Commit = m[1]
+			}
+		case strings.HasPrefix(low, "shader cache impact"):
+			if i := strings.LastIndex(ln, ": "); i >= 0 {
+				b.Shader = strings.TrimSpace(ln[i+2:])
+			}
+		}
+	}
+	return b
+}
+
+// Local describes what is installed next to the launcher.
+type Local struct {
+	HasDir bool
+	HasVer bool
+	Ver    Version
+	Info   BuildInfo
+}
+
+func readLocal(larpDir string) Local {
+	var l Local
+	if st, err := os.Stat(larpDir); err == nil && st.IsDir() {
+		l.HasDir = true
+	}
+	if b, err := os.ReadFile(filepath.Join(larpDir, "BUILD.txt")); err == nil {
+		l.Info = parseBuild(string(b))
+		l.Ver, l.HasVer = l.Info.Version, l.Info.HasVersion
+	}
+	// Fallback / safety net: marker written by the launcher after each install.
+	if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
+		if mv, ok := parseVersion(string(b)); ok && (!l.HasVer || l.Ver.Less(mv)) {
+			l.Ver, l.HasVer = mv, true
+		}
+	}
+	return l
+}
+
+// ---------------------------------------------------------------- releases
+
+type Asset struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	URL    string `json:"browser_download_url"`
+	Digest string `json:"digest"` // "sha256:<hex>" when GitHub provides it
+}
+
+type Release struct {
+	Tag        string  `json:"tag_name"`
+	Name       string  `json:"name"`
+	Draft      bool    `json:"draft"`
+	Prerelease bool    `json:"prerelease"`
+	Assets     []Asset `json:"assets"`
+}
+
+func fetchReleases(ctx context.Context, c *http.Client, repo string) ([]Release, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", apiBase+"/repos/"+repo+"/releases?per_page=50", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cannot reach GitHub: %w", err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == 403 || resp.StatusCode == 429:
+		return nil, errors.New("GitHub rate limit reached, try again later")
+	case resp.StatusCode != 200:
+		return nil, fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+	}
+	var rels []Release
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&rels); err != nil {
+		return nil, fmt.Errorf("bad response from GitHub: %w", err)
+	}
+	return rels, nil
+}
+
+var (
+	badWords  = []string{"linux", "proton", "amd", "source", "tooling", "symbols", "pdb"}
+	updWords  = []string{"update", "patch", "delta", "upd"}
+	skipRelRe = regexp.MustCompile(`(?i)\b(amd|linux|proton|test)\b`)
+)
+
+func hasAny(s string, words ...string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// chooseAsset picks the FULL or UPDATE zip of a release. launcher.json regexes
+// win over the built-in name heuristics.
+func chooseAsset(r Release, kind string, cfg Config) *Asset {
+	pat := cfg.FullAsset
+	if kind == "update" {
+		pat = cfg.UpdateAsset
+	}
+	if strings.TrimSpace(pat) != "" {
+		re, err := regexp.Compile("(?i)" + pat)
+		if err != nil {
+			return nil
+		}
+		for i := range r.Assets {
+			if re.MatchString(r.Assets[i].Name) {
+				return &r.Assets[i]
+			}
+		}
+		return nil
+	}
+	best, pick := 0, (*Asset)(nil)
+	for i := range r.Assets {
+		a := &r.Assets[i]
+		n := strings.ToLower(a.Name)
+		if !strings.HasSuffix(n, ".zip") || hasAny(n, badWords...) {
+			continue
+		}
+		isUpd := hasAny(n, updWords...)
+		score := 1
+		if kind == "update" {
+			if !isUpd {
+				continue
+			}
+		} else {
+			if isUpd {
+				continue
+			}
+			if strings.Contains(n, "full") {
+				score += 10
+			}
+			if hasAny(n, "windows", "win") {
+				score += 3
+			}
+			if strings.Contains(n, "nvidia") {
+				score += 2
+			}
+		}
+		if score > best {
+			best, pick = score, a
+		}
+	}
+	return pick
+}
+
+// pickLatest returns the newest stable release (by version tag) that carries
+// the needed asset kind: "full" or "any" (full or update).
+func pickLatest(rels []Release, cfg Config, need string) (*Release, Version) {
+	var best *Release
+	var bv Version
+	for i := range rels {
+		r := &rels[i]
+		if r.Draft || r.Prerelease {
+			continue
+		}
+		v, ok := parseVersion(r.Tag)
+		if !ok || skipRelRe.MatchString(r.Tag+" "+r.Name) {
+			continue
+		}
+		hasFull := chooseAsset(*r, "full", cfg) != nil
+		hasUpd := chooseAsset(*r, "update", cfg) != nil
+		if (need == "full" && !hasFull) || (need == "any" && !hasFull && !hasUpd) {
+			continue
+		}
+		if best == nil || bv.Less(v) {
+			best, bv = r, v
+		}
+	}
+	return best, bv
+}
+
+type Plan struct {
+	Kind    string // "none" | "full" | "update"
+	Release *Release
+	Asset   *Asset
+	Version Version
+}
+
+func makePlan(l Local, rels []Release, cfg Config) (Plan, error) {
+	if !l.HasVer {
+		r, v := pickLatest(rels, cfg, "full")
+		if r == nil {
+			return Plan{}, errors.New("no Windows FULL package found in the GitHub releases")
+		}
+		return Plan{"full", r, chooseAsset(*r, "full", cfg), v}, nil
+	}
+	r, v := pickLatest(rels, cfg, "any")
+	if r == nil || !l.Ver.Less(v) {
+		return Plan{Kind: "none", Version: l.Ver}, nil
+	}
+	if a := chooseAsset(*r, "update", cfg); a != nil {
+		return Plan{"update", r, a, v}, nil
+	}
+	// Release has no separate update package: fall back to its FULL package.
+	return Plan{"update", r, chooseAsset(*r, "full", cfg), v}, nil
+}
+
+// ---------------------------------------------------------------- download
+
+type Progress func(done, total int64)
+
+type countWriter struct {
+	done, total int64
+	prog        Progress
+	onWrite     func()
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	c.done += int64(len(p))
+	if c.onWrite != nil {
+		c.onWrite()
+	}
+	if c.prog != nil {
+		c.prog(c.done, c.total)
+	}
+	return len(p), nil
+}
+
+func download(ctx context.Context, c *http.Client, a *Asset, dest string, prog Progress) error {
+	// Abort when no bytes arrive for 60 s.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(60*time.Second, cancel)
+	defer idle.Stop()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", a.URL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", "application/octet-stream")
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+	}
+	total := resp.ContentLength
+	if total <= 0 {
+		total = a.Size
+	}
+	f, err := os.Create(dest)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	cw := &countWriter{total: total, prog: prog, onWrite: func() { idle.Reset(60 * time.Second) }}
+	n, err := io.Copy(io.MultiWriter(f, h, cw), resp.Body)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("download interrupted: %w", err)
+	}
+	if a.Size > 0 && n != a.Size {
+		return fmt.Errorf("download incomplete (%d of %d bytes)", n, a.Size)
+	}
+	if d := strings.ToLower(a.Digest); strings.HasPrefix(d, "sha256:") {
+		if got := hex.EncodeToString(h.Sum(nil)); got != strings.TrimPrefix(d, "sha256:") {
+			return errors.New("checksum mismatch, the downloaded file is corrupt")
+		}
+	}
+	if prog != nil {
+		prog(n, n)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- extraction
+
+type zipItem struct {
+	f      *zip.File
+	target string
+	rel    string // path relative to the Larp folder, slash separated
+}
+
+func isInside(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// extractZip unpacks a release zip so that the result is exeDir/Larp/....
+// Works for zips that contain a top-level "Larp/" folder and for flat zips.
+// Existing files are overwritten (via temp file + rename); game-dir.txt
+// is never overwritten.
+func extractZip(zipPath, exeDir string, prog Progress) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("bad archive: %w", err)
+	}
+	defer zr.Close()
+
+	larpDir := filepath.Join(exeDir, larpDirName)
+	type ent struct {
+		f    *zip.File
+		name string
+	}
+	var ents []ent
+	allPrefixed := true
+	for _, f := range zr.File {
+		name := strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "./")
+		if name == "" || strings.HasPrefix(name, "__MACOSX/") {
+			continue
+		}
+		if strings.Contains(name, ":") || strings.HasPrefix(name, "/") || path.Clean(name) == ".." || strings.HasPrefix(path.Clean(name), "../") {
+			return fmt.Errorf("unsafe path in archive: %q", f.Name)
+		}
+		ents = append(ents, ent{f, name})
+		if !f.FileInfo().IsDir() && !strings.HasPrefix(strings.ToLower(name), strings.ToLower(larpDirName)+"/") {
+			allPrefixed = false
+		}
+	}
+
+	var items []zipItem
+	var total int64
+	for _, e := range ents {
+		rel := path.Clean(e.name)
+		if allPrefixed {
+			if strings.EqualFold(rel, larpDirName) {
+				continue
+			}
+			rel = strings.TrimPrefix(rel[len(larpDirName):], "/")
+		}
+		target := filepath.Join(larpDir, filepath.FromSlash(rel))
+		if !isInside(larpDir, target) {
+			return fmt.Errorf("unsafe path in archive: %q", e.f.Name)
+		}
+		if e.f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		items = append(items, zipItem{e.f, target, rel})
+		total += int64(e.f.UncompressedSize64)
+	}
+	if err := os.MkdirAll(larpDir, 0o755); err != nil {
+		return err
+	}
+
+	var done int64
+	for _, it := range items {
+		if strings.EqualFold(it.rel, "game-dir.txt") {
+			if _, err := os.Stat(it.target); err == nil {
+				done += int64(it.f.UncompressedSize64)
+				continue
+			}
+		}
+		if err := extractOne(it, func(n int64) {
+			done += n
+			if prog != nil {
+				prog(done, total)
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	if prog != nil {
+		prog(total, total)
+	}
+	return nil
+}
+
+func extractOne(it zipItem, add func(int64)) error {
+	if err := os.MkdirAll(filepath.Dir(it.target), 0o755); err != nil {
+		return err
+	}
+	src, err := it.f.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	tmp := it.target + ".larp-tmp"
+	dst, err := os.Create(tmp)
+	if err != nil {
+		return fmt.Errorf("cannot write %s: %w", it.rel, err)
+	}
+	_, err = io.Copy(dst, io.TeeReader(src, writerFunc(func(n int) { add(int64(n)) })))
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("cannot write %s: %w", it.rel, err)
+	}
+	if err := os.Rename(tmp, it.target); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("cannot replace %s (is the game still running?): %w", it.rel, err)
+	}
+	return nil
+}
+
+type writerFunc func(n int)
+
+func (w writerFunc) Write(p []byte) (int, error) { w(len(p)); return len(p), nil }
+
+// installPlan downloads the plan's asset next to the exe, extracts it, and
+// records the installed tag. phase is called with "download" then "extract".
+func installPlan(ctx context.Context, c *http.Client, exeDir string, p Plan, phase func(string), prog Progress) error {
+	if p.Asset == nil {
+		return errors.New("release has no usable package")
+	}
+	tmp, err := os.CreateTemp(exeDir, ".larp-download-*.zip")
+	if err != nil {
+		return fmt.Errorf("cannot write next to the launcher (%s): %w", exeDir, err)
+	}
+	name := tmp.Name()
+	tmp.Close()
+	defer os.Remove(name)
+
+	phase("download")
+	if err := download(ctx, c, p.Asset, name, prog); err != nil {
+		return err
+	}
+	phase("extract")
+	if err := extractZip(name, exeDir, prog); err != nil {
+		return err
+	}
+	larpDir := filepath.Join(exeDir, larpDirName)
+	if err := os.MkdirAll(larpDir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(larpDir, ".launcher-version"), []byte(p.Release.Tag), 0o644)
+}
+
+func cleanupTemp(exeDir string) {
+	m, _ := filepath.Glob(filepath.Join(exeDir, ".larp-download-*.zip"))
+	for _, f := range m {
+		os.Remove(f)
+	}
+}
+
+// ---------------------------------------------------------------- game-dir.txt
+
+func gameDirFile(larpDir string) string { return filepath.Join(larpDir, "game-dir.txt") }
+
+// ensureGameDirFile creates Larp/game-dir.txt (empty) if it does not exist.
+func ensureGameDirFile(larpDir string) error {
+	p := gameDirFile(larpDir)
+	if _, err := os.Stat(p); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, nil, 0o644)
+}
+
+func readGameDir(larpDir string) string {
+	b, err := os.ReadFile(gameDirFile(larpDir))
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimPrefix(string(b), "\ufeff")
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
+func writeGameDir(larpDir, dir string) error {
+	if err := os.MkdirAll(filepath.Dir(gameDirFile(larpDir)), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(gameDirFile(larpDir), []byte(dir), 0o644) // UTF-8, no BOM, no newline
+}
+
+func isDir(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+// ---------------------------------------------------------------- misc
+
+func fmtBytes(n int64) string {
+	const k = 1024.0
+	f := float64(n)
+	switch {
+	case f >= k*k*k:
+		return fmt.Sprintf("%.2f GB", f/(k*k*k))
+	case f >= k*k:
+		return fmt.Sprintf("%.1f MB", f/(k*k))
+	case f >= k:
+		return fmt.Sprintf("%.0f KB", f/k)
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+func shorten(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n-1]) + "…"
+}
