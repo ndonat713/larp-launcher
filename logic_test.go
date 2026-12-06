@@ -317,3 +317,47 @@ func TestLauncherUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractWrapperFolders(t *testing.T) {
+	cases := map[string]map[string]string{
+		"package folder":   {"larp-v1.1.12-windows-nvidia-UPDATE/BUILD.txt": "B", "larp-v1.1.12-windows-nvidia-UPDATE/bin/a.dll": "A"},
+		"nested Larp":      {"Larp/Larp/BUILD.txt": "B", "Larp/Larp/bin/a.dll": "A"},
+		"wrapper + Larp":   {"pkg-larp-update/Larp/BUILD.txt": "B", "pkg-larp-update/Larp/bin/a.dll": "A"},
+		"plain Larp":       {"Larp/BUILD.txt": "B", "Larp/bin/a.dll": "A"},
+		"flat":             {"BUILD.txt": "B", "bin/a.dll": "A"},
+		"bin only":         {"bin/a.dll": "A"},
+		"Larp + root junk": {"Larp/BUILD.txt": "B", "Larp/bin/a.dll": "A", "README.txt": "r", "series-x.cmd": "c"},
+	}
+	for name, files := range cases {
+		dir := t.TempDir()
+		if err := extractZip(makeZip(t, files), dir, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if read(t, filepath.Join(dir, "Larp", "bin", "a.dll")) != "A" {
+			t.Errorf("%s: a.dll not at Larp/bin", name)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "Larp", "Larp")); err == nil {
+			t.Errorf("%s: nested Larp/Larp created", name)
+		}
+		ents, _ := os.ReadDir(filepath.Join(dir, "Larp"))
+		for _, e := range ents {
+			if e.IsDir() && e.Name() != "bin" {
+				t.Errorf("%s: unexpected folder %s inside Larp", name, e.Name())
+			}
+		}
+	}
+}
+
+func TestRootJunkIgnored(t *testing.T) {
+	dir := t.TempDir()
+	z := makeZip(t, map[string]string{"Larp/BUILD.txt": "B", "Larp/bin/a.dll": "A", "README.txt": "r"})
+	if err := extractZip(z, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "README.txt")); err == nil {
+		t.Fatal("root file outside Larp/ was extracted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Larp", "README.txt")); err == nil {
+		t.Fatal("root file ended up inside Larp/")
+	}
+}

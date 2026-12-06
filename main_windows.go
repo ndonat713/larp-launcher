@@ -257,7 +257,8 @@ type fonts struct{ title, tag, h1, body, small, btn, tbar, tbarB uintptr }
 
 type app struct {
 	hwnd    uintptr
-	exeDir  string
+	exeDir  string // where the launcher exe and its settings live
+	root    string // parent of the Larp folder (= exeDir, or its parent if the exe sits inside a Larp folder)
 	larpDir string
 	cfg     Config
 	client  *http.Client
@@ -1131,7 +1132,7 @@ func (a *app) pipeline() {
 			a.fail(fmt.Errorf("internal error: %v", r))
 		}
 	}()
-	cleanupTemp(a.exeDir)
+	cleanupTemp(a.root)
 	a.refreshLocalInfo()
 	local := readLocal(a.larpDir)
 
@@ -1212,7 +1213,7 @@ func (a *app) install(p Plan) error {
 	var lastBytes int64
 	var speed float64
 	phase := "download"
-	return installPlan(a.ctx, a.client, a.exeDir, p,
+	return installPlan(a.ctx, a.client, a.root, p,
 		func(ph string) {
 			phase, last = ph, time.Time{}
 			if ph == "extract" {
@@ -1378,13 +1379,17 @@ func main() {
 	}
 	exeDir := filepath.Dir(exe)
 	_ = os.Remove(exe + ".old") // leftover from a launcher self-update
+	root := exeDir
+	if strings.EqualFold(filepath.Base(exeDir), larpDirName) {
+		root = filepath.Dir(exeDir) // exe was put inside the Larp folder: don't nest Larp/Larp
+	}
 
 	pSetProcessDPIAware.Call()
 	pCoInitializeEx.Call(0, 2) // STA, needed by the folder dialog
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &app{
-		exeDir: exeDir, larpDir: filepath.Join(exeDir, larpDirName), cfg: loadConfig(exeDir),
+		exeDir: exeDir, root: root, larpDir: filepath.Join(root, larpDirName), cfg: loadConfig(exeDir),
 		ctx: ctx, cancel: cancel, hover: -1, pressed: -1, browseCh: make(chan string, 1),
 		client: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,

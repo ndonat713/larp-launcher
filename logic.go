@@ -143,10 +143,12 @@ func readLocal(larpDir string) Local {
 		l.Info = parseBuild(string(b))
 		l.Ver, l.HasVer = l.Info.Version, l.Info.HasVersion
 	}
-	// Fallback / safety net: marker written by the launcher after each install.
-	if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
-		if mv, ok := parseVersion(string(b)); ok && (!l.HasVer || l.Ver.Less(mv)) {
-			l.Ver, l.HasVer = mv, true
+	// Fallback only when BUILD.txt is missing or has no version: marker written after installs.
+	if !l.HasVer {
+		if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
+			if mv, ok := parseVersion(string(b)); ok {
+				l.Ver, l.HasVer = mv, true
+			}
 		}
 	}
 	return l
@@ -417,7 +419,6 @@ func extractZip(zipPath, exeDir string, prog Progress) error {
 		name string
 	}
 	var ents []ent
-	allPrefixed := true
 	for _, f := range zr.File {
 		name := strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "./")
 		if name == "" || strings.HasPrefix(name, "__MACOSX/") {
@@ -427,20 +428,79 @@ func extractZip(zipPath, exeDir string, prog Progress) error {
 			return fmt.Errorf("unsafe path in archive: %q", f.Name)
 		}
 		ents = append(ents, ent{f, name})
-		if !f.FileInfo().IsDir() && !strings.HasPrefix(strings.ToLower(name), strings.ToLower(larpDirName)+"/") {
-			allPrefixed = false
+	}
+
+	// If the archive has a top-level "Larp/" folder, only that folder is installed
+	// (files outside it are ignored). Otherwise the whole archive goes into Larp/.
+	base := ""
+	for _, e := range ents {
+		if strings.HasPrefix(strings.ToLower(e.name), strings.ToLower(larpDirName)+"/") {
+			base = larpDirName + "/"
+			break
 		}
 	}
+	if base != "" {
+		kept := ents[:0]
+		for _, e := range ents {
+			if strings.HasPrefix(strings.ToLower(e.name), strings.ToLower(base)) {
+				kept = append(kept, e)
+			}
+		}
+		ents = kept
+	}
+
+	// Additional wrapper folders: a single top-level folder shared by every file that is
+	// "Larp" again or looks like a package folder (e.g. "larp-v1.1.12-...-UPDATE") and is
+	// not a real content folder of the installed game.
+	wrap := ""
+	for {
+		top := ""
+		for _, e := range ents {
+			if e.f.FileInfo().IsDir() {
+				continue
+			}
+			rest := e.name[len(base):]
+			if !strings.HasPrefix(strings.ToLower(rest), strings.ToLower(wrap)) {
+				top = ""
+				break
+			}
+			rest = rest[len(wrap):]
+			k := strings.Index(rest, "/")
+			if k <= 0 {
+				top = ""
+				break
+			}
+			if top == "" {
+				top = rest[:k]
+			} else if !strings.EqualFold(top, rest[:k]) {
+				top = ""
+				break
+			}
+		}
+		if top == "" {
+			break
+		}
+		lt := strings.ToLower(top)
+		isWrapper := lt == strings.ToLower(larpDirName) || (strings.Contains(lt, "larp") && !isDir(filepath.Join(larpDir, wrap, top)))
+		if !isWrapper {
+			break
+		}
+		wrap += top + "/"
+	}
+	strip := base + wrap
 
 	var items []zipItem
 	var total int64
 	for _, e := range ents {
 		rel := path.Clean(e.name)
-		if allPrefixed {
-			if strings.EqualFold(rel, larpDirName) {
+		if strip != "" {
+			if !strings.HasPrefix(strings.ToLower(rel+"/"), strings.ToLower(strip)) {
 				continue
 			}
-			rel = strings.TrimPrefix(rel[len(larpDirName):], "/")
+			rel = strings.TrimSuffix((rel + "/")[len(strip):], "/") // drop the wrapper prefix
+			if rel == "" {
+				continue
+			}
 		}
 		target := filepath.Join(larpDir, filepath.FromSlash(rel))
 		if !isInside(larpDir, target) {
