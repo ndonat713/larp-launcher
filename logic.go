@@ -37,6 +37,8 @@ type Config struct {
 	Repo        string `json:"repo"`
 	FullAsset   string `json:"fullAsset"`   // regex matched against asset names
 	UpdateAsset string `json:"updateAsset"` // regex matched against asset names
+	// GitHub repo ("owner/name") whose releases carry the launcher itself. Empty = not set up yet.
+	LauncherRepo string `json:"launcherRepo"`
 }
 
 func loadConfig(exeDir string) Config {
@@ -611,4 +613,176 @@ func shorten(s string, n int) string {
 		return string(r)
 	}
 	return string(r[:n-1]) + "…"
+}
+
+// ---------------------------------------------------------------- series-x/s.cmd
+
+// transformCmd adapts the content of Larp\series-x.cmd / series-s.cmd:
+//   - debug off: "pause" lines (and a trailing "& pause") are removed
+//   - skipIntro off: " -Intro" is added to the launch.ps1 command (before %*)
+//
+// Everything else (encoding, line endings, other lines) is kept as is, so
+// changes to the cmd files are picked up automatically.
+func transformCmd(content string, skipIntro, debug bool) string {
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		cr := ""
+		body := ln
+		if strings.HasSuffix(body, "\r") {
+			cr, body = "\r", strings.TrimSuffix(body, "\r")
+		}
+		low := strings.ToLower(strings.TrimSpace(body))
+		if !debug {
+			if low == "pause" || strings.HasPrefix(low, "pause ") || strings.HasPrefix(low, "pause>") {
+				continue
+			}
+			if strings.HasSuffix(low, "& pause") || strings.HasSuffix(low, "&pause") {
+				i := strings.LastIndex(body, "&")
+				body = strings.TrimRight(body[:i], " \t")
+				low = strings.ToLower(strings.TrimSpace(body))
+			}
+		}
+		if !skipIntro && strings.Contains(low, "launch.ps1") && !strings.Contains(low, "-intro") {
+			if i := strings.LastIndex(body, "%*"); i >= 0 {
+				body = strings.TrimRight(body[:i], " \t") + " -Intro " + body[i:]
+			} else {
+				body = strings.TrimRight(body, " \t") + " -Intro"
+			}
+		}
+		out = append(out, body+cr)
+	}
+	return strings.Join(out, "\n")
+}
+
+// findSeriesCmd locates Larp\series-x.cmd or series-s.cmd (case-insensitive).
+func findSeriesCmd(larpDir, series string) string {
+	want := "series-x.cmd"
+	if series == "S" {
+		want = "series-s.cmd"
+	}
+	ents, err := os.ReadDir(larpDir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range ents {
+		if !e.IsDir() && strings.EqualFold(e.Name(), want) {
+			return filepath.Join(larpDir, e.Name())
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------- launcher self-update
+
+var launcherVersion = "1.0.0" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
+
+var launcherTagRe = regexp.MustCompile(`(\d{1,3}\.\d{1,4}\.\d{1,4})`)
+
+func chooseLauncherAsset(r Release) *Asset {
+	for i := range r.Assets {
+		n := strings.ToLower(r.Assets[i].Name)
+		if strings.Contains(n, "launcher") && (strings.HasSuffix(n, ".exe") || strings.HasSuffix(n, ".zip")) {
+			return &r.Assets[i]
+		}
+	}
+	return nil
+}
+
+// latestLauncher returns the newest stable release that carries a launcher asset.
+// Tags like "v1.2.0" or "launcher-v1.2.0" are accepted.
+func latestLauncher(rels []Release) (*Release, Version, *Asset) {
+	var best *Release
+	var bv Version
+	var ba *Asset
+	for i := range rels {
+		r := &rels[i]
+		if r.Draft || r.Prerelease {
+			continue
+		}
+		m := launcherTagRe.FindString(r.Tag)
+		v, ok := parseVersion(m)
+		a := chooseLauncherAsset(*r)
+		if !ok || a == nil {
+			continue
+		}
+		if best == nil || bv.Less(v) {
+			best, bv, ba = r, v, a
+		}
+	}
+	return best, bv, ba
+}
+
+// installLauncherUpdate downloads the asset (.exe or .zip containing an .exe) and
+// swaps it in place of the running exe (the old one is kept as <exe>.old).
+func installLauncherUpdate(ctx context.Context, c *http.Client, exePath string, a *Asset, prog Progress) error {
+	dir := filepath.Dir(exePath)
+	tmp, err := os.CreateTemp(dir, ".launcher-dl-*")
+	if err != nil {
+		return fmt.Errorf("cannot write next to the launcher: %w", err)
+	}
+	name := tmp.Name()
+	tmp.Close()
+	defer os.Remove(name)
+	if err := download(ctx, c, a, name, prog); err != nil {
+		return err
+	}
+	newPath := exePath + ".new"
+	if strings.HasSuffix(strings.ToLower(a.Name), ".zip") {
+		if err := extractExeFromZip(name, newPath); err != nil {
+			return err
+		}
+	} else if err := os.Rename(name, newPath); err != nil {
+		return err
+	}
+	old := exePath + ".old"
+	os.Remove(old)
+	if err := os.Rename(exePath, old); err != nil {
+		os.Remove(newPath)
+		return fmt.Errorf("cannot replace the launcher: %w", err)
+	}
+	if err := os.Rename(newPath, exePath); err != nil {
+		_ = os.Rename(old, exePath)
+		os.Remove(newPath)
+		return fmt.Errorf("cannot replace the launcher: %w", err)
+	}
+	return nil
+}
+
+func extractExeFromZip(zipPath, dest string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("bad archive: %w", err)
+	}
+	defer zr.Close()
+	var pick *zip.File
+	for _, f := range zr.File {
+		n := strings.ToLower(f.Name)
+		if f.FileInfo().IsDir() || !strings.HasSuffix(n, ".exe") {
+			continue
+		}
+		if pick == nil || strings.Contains(n, "launcher") {
+			pick = f
+		}
+	}
+	if pick == nil {
+		return errors.New("no .exe found in the launcher archive")
+	}
+	src, err := pick.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.Create(dest)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, io.LimitReader(src, 256<<20))
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(dest)
+	}
+	return err
 }

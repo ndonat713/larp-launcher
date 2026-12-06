@@ -243,12 +243,14 @@ type state struct {
 	busy, running, isErr        bool
 	buildLine, shaderLine, game string
 	series                      string // "X" or "S"
-	skipIntro                   bool
+	skipIntro, debug            bool
+	lStatus, lAvail             string // launcher tab
+	lBusy                       bool
 }
 
 type layout struct {
 	W, H, heroH int32
-	btn         [10]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox
+	btn         [13]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button
 }
 
 type fonts struct{ title, tag, h1, body, small, btn, tbar, tbarB uintptr }
@@ -268,12 +270,28 @@ type app struct {
 	stockBrush, nullPen, palmBrush, whitePen uintptr
 
 	hover, pressed int
-	tab            int // 0 = home, 1 = settings (UI thread only)
+	tab            int // 0 = home, 1 = settings, 2 = launcher (UI thread only)
 	tracking       bool
 	browseCh       chan string
 
-	mu sync.Mutex
-	st state
+	mu   sync.Mutex
+	st   state
+	lNew *launcherUpdate
+}
+
+type launcherUpdate struct {
+	asset *Asset
+	ver   Version
+}
+
+func tabOf(i int) int {
+	switch i {
+	case 8:
+		return 1
+	case 11:
+		return 2
+	}
+	return 0
 }
 
 var theApp *app
@@ -559,21 +577,33 @@ func (a *app) drawPanel(hdc uintptr, st state) {
 	lw := x0 + barW + a.sc(40)
 	enabled := !st.busy && !st.running
 
+	if a.tab == 2 {
+		a.text(hdc, "LARP Launcher", a.f.h1, colText, rc{x0, hy + a.sc(22), W - x0, hy + a.sc(60)}, dtLeft|dtSingle|dtNoPrefix, 0)
+		a.text(hdc, "Version "+launcherVersion, a.f.body, colSub, rc{x0, hy + a.sc(62), W - x0, hy + a.sc(86)}, dtLeft|dtSingle|dtNoPrefix, 0)
+		src := "Update source: not set up yet"
+		if a.cfg.LauncherRepo != "" {
+			src = "Update source: github.com/" + a.cfg.LauncherRepo
+		}
+		a.text(hdc, src, a.f.small, colDim, rc{x0, hy + a.sc(90), W - x0, hy + a.sc(110)}, dtLeft|dtSingle|dtNoPrefix, 0)
+		a.text(hdc, st.lStatus, a.f.body, colSub, rc{x0, hy + a.sc(110), W - x0, hy + a.sc(134)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		lbl := "CHECK FOR LAUNCHER UPDATE"
+		if st.lAvail != "" {
+			lbl = "UPDATE TO " + st.lAvail
+		}
+		a.button(hdc, 12, lbl, a.f.tbarB, enabled && !st.lBusy, false)
+		return
+	}
 	if a.tab == 1 {
 		lab := func(s string, x int32) {
 			a.text(hdc, s, a.f.tbarB, colDim, rc{x, hy + a.sc(22), x + a.sc(260), hy + a.sc(42)}, dtLeft|dtSingle|dtNoClip, a.sc(2))
 		}
 		lab("EDITION", a.lay.btn[5].l)
-		lab("INTRO", a.lay.btn[9].l)
+		lab("LAUNCH OPTIONS", a.lay.btn[9].l)
 		lab("TOOLS", a.lay.btn[1].l)
 		a.seg(hdc, 5, "SERIES X", st.series != "S", enabled)
 		a.seg(hdc, 6, "SERIES S", st.series == "S", enabled)
 		a.checkbox(hdc, 9, "Skip intro", st.skipIntro, enabled)
-		hint := "Intro is skipped on launch."
-		if !st.skipIntro {
-			hint = "Launches with the -Intro switch."
-		}
-		a.text(hdc, hint, a.f.small, colDim, rc{a.lay.btn[9].l, hy + a.sc(94), a.lay.btn[9].l + a.sc(260), hy + a.sc(116)}, dtLeft|dtSingle|dtNoPrefix, 0)
+		a.checkbox(hdc, 10, "Debug", st.debug, enabled)
 		a.button(hdc, 1, "GAME FOLDER", a.f.tbarB, enabled, false)
 		a.button(hdc, 2, "CHECK FOR UPDATES", a.f.tbarB, enabled, false)
 		g := "Game folder: not set"
@@ -653,20 +683,23 @@ func max32(a, b int32) int32 {
 
 func (a *app) drawTitlebar(hdc uintptr) {
 	a.text(hdc, "LARP LAUNCHER", a.f.tbarB, rgb(240, 228, 255), rc{a.sc(20), a.sc(10), a.sc(400), a.sc(32)}, dtLeft|dtSingle|dtNoClip, a.sc(3))
-	for _, i := range []int{7, 8} {
+	for _, i := range []int{7, 8, 11} {
 		r := a.lay.btn[i]
 		lbl := "HOME"
-		if i == 8 {
+		switch i {
+		case 8:
 			lbl = "SETTINGS"
+		case 11:
+			lbl = "LAUNCHER"
 		}
 		col := colSub
-		if a.tab == i-7 {
+		if a.tab == tabOf(i) {
 			col = colText
 		} else if a.hover == i {
 			col = rgb(235, 225, 255)
 		}
 		a.text(hdc, lbl, a.f.tbarB, col, r, dtCenter|dtVCenter|dtSingle|dtNoPrefix, a.sc(2))
-		if a.tab == i-7 {
+		if a.tab == tabOf(i) {
 			grad(hdc, rc{r.l + a.sc(10), r.b - a.sc(3), r.r - a.sc(10), r.b}, colPink, colOrange, false)
 		}
 	}
@@ -715,8 +748,10 @@ func (a *app) visible(i int) bool {
 	switch i {
 	case 0:
 		return a.tab == 0
-	case 1, 2, 5, 6, 9:
+	case 1, 2, 5, 6, 9, 10:
 		return a.tab == 1
+	case 12:
+		return a.tab == 2
 	}
 	return true
 }
@@ -773,18 +808,33 @@ func (a *app) click(i int) {
 		if i == 6 {
 			sel = "S"
 		}
-		saveSettings(a.exeDir, sel, st.skipIntro)
+		saveSettings(a.exeDir, sel, st.skipIntro, st.debug)
 		a.update(func(s *state) { s.series = sel })
 	case 9:
 		if !idle {
 			return
 		}
-		saveSettings(a.exeDir, st.series, !st.skipIntro)
+		saveSettings(a.exeDir, st.series, !st.skipIntro, st.debug)
 		a.update(func(s *state) { s.skipIntro = !s.skipIntro })
-	case 7, 8:
-		a.tab = i - 7
+	case 10:
+		if !idle {
+			return
+		}
+		saveSettings(a.exeDir, st.series, st.skipIntro, !st.debug)
+		a.update(func(s *state) { s.debug = !s.debug })
+	case 7, 8, 11:
+		a.tab = tabOf(i)
 		a.hover = -1
 		a.refresh()
+	case 12:
+		if !idle || st.lBusy {
+			return
+		}
+		if st.lAvail != "" {
+			a.applyLauncherUpdate()
+		} else {
+			a.checkLauncher()
+		}
 	case 3:
 		pShowWindow.Call(a.hwnd, swMinimize)
 	case 4:
@@ -946,9 +996,9 @@ func (a *app) findLaunchScript() string {
 	return ""
 }
 
-// launcher-settings.txt: "series=X|S" and "skipIntro=1|0" (legacy: a lone "X"/"S").
-func loadSettings(exeDir string) (series string, skipIntro bool) {
-	series, skipIntro = "X", true
+// launcher-settings.txt: "series=X|S", "skipIntro=1|0", "debug=1|0" (legacy: a lone "X"/"S").
+func loadSettings(exeDir string) (series string, skipIntro, debug bool) {
+	series = "X"
 	b, err := os.ReadFile(filepath.Join(exeDir, "launcher-settings.txt"))
 	if err != nil {
 		return
@@ -969,18 +1019,92 @@ func loadSettings(exeDir string) (series string, skipIntro bool) {
 				series = "S"
 			}
 		case "skipintro":
-			skipIntro = v != "0" && !strings.EqualFold(v, "false")
+			skipIntro = v == "1" || strings.EqualFold(v, "true")
+		case "debug":
+			debug = v == "1" || strings.EqualFold(v, "true")
 		}
 	}
 	return
 }
 
-func saveSettings(exeDir, series string, skipIntro bool) {
-	v := "0"
-	if skipIntro {
-		v = "1"
+func saveSettings(exeDir, series string, skipIntro, debug bool) {
+	b2s := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
 	}
-	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"), []byte("series="+series+"\r\nskipIntro="+v+"\r\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"),
+		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\n"), 0o644)
+}
+
+func (a *app) checkLauncher() {
+	repo := a.cfg.LauncherRepo
+	if repo == "" {
+		a.update(func(s *state) { s.lStatus = "No update source configured yet (launcherRepo in launcher.json)." })
+		return
+	}
+	a.update(func(s *state) { s.lBusy, s.lStatus = true, "Checking for launcher updates…" })
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+		defer cancel()
+		rels, err := fetchReleases(ctx, a.client, repo)
+		if err != nil {
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, shorten(err.Error(), 100) })
+			return
+		}
+		r, v, as := latestLauncher(rels)
+		cur, _ := parseVersion(launcherVersion)
+		switch {
+		case r == nil:
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, "No launcher release found." })
+		case cur.Less(v):
+			a.update(func(s *state) {
+				a.lNew = &launcherUpdate{asset: as, ver: v}
+				s.lBusy, s.lAvail, s.lStatus = false, v.String(), "Update available: "+v.String()
+			})
+		default:
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, "The launcher is up to date." })
+		}
+	}()
+}
+
+func (a *app) applyLauncherUpdate() {
+	a.mu.Lock()
+	u := a.lNew
+	a.mu.Unlock()
+	if u == nil {
+		return
+	}
+	a.update(func(s *state) { s.lBusy, s.lStatus = true, "Downloading launcher "+u.ver.String()+"…" })
+	go func() {
+		exe, err := os.Executable()
+		if err == nil {
+			var last time.Time
+			err = installLauncherUpdate(a.ctx, a.client, exe, u.asset, func(d, t int64) {
+				if time.Since(last) < 150*time.Millisecond && d != t {
+					return
+				}
+				last = time.Now()
+				msg := "Downloading launcher… " + fmtBytes(d)
+				if t > 0 {
+					msg = fmt.Sprintf("Downloading launcher… %d%%", int(float64(d)/float64(t)*100))
+				}
+				a.update(func(s *state) { s.lStatus = msg })
+			})
+		}
+		if err != nil {
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, "Update failed: "+shorten(err.Error(), 80) })
+			return
+		}
+		cmd := exec.Command(exe, "--restarted")
+		cmd.Dir = a.exeDir
+		if err := cmd.Start(); err != nil {
+			a.update(func(s *state) { s.lBusy, s.lAvail, s.lStatus = false, "", "Updated. Please start the launcher again." })
+			return
+		}
+		pPostMessage.Call(a.hwnd, 0x0010, 0, 0) // WM_CLOSE
+	}()
 }
 
 func (a *app) startPipeline() {
@@ -1159,19 +1283,47 @@ func (a *app) play() {
 	if !snap.skipIntro {
 		extra += " -Intro"
 	}
+	sub := ""
+	attr := &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	if snap.debug {
+		attr = &syscall.SysProcAttr{}
+		sub = "Close the console window when you are done."
+	}
+	var line, tmpCmd string
+	if src := findSeriesCmd(a.larpDir, snap.series); src != "" {
+		// Use the current series-x/s.cmd, adapted to the launcher options.
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			a.setStatus("Could not read "+filepath.Base(src), shorten(err.Error(), 100), -1)
+			return
+		}
+		tmpCmd = filepath.Join(a.larpDir, ".launcher-run.cmd")
+		if err := os.WriteFile(tmpCmd, []byte(transformCmd(string(raw), snap.skipIntro, snap.debug)), 0o644); err != nil {
+			a.setStatus("Could not prepare launch script", shorten(err.Error(), 100), -1)
+			return
+		}
+		line = `"` + tmpCmd + `"`
+	} else {
+		// Fallback when the .cmd file is missing: the same command built in.
+		line = `powershell -NoProfile -ExecutionPolicy Bypass -File "` + script + `"` + extra
+		if snap.debug {
+			line += " & pause"
+		}
+	}
 	cmd := exec.Command("cmd.exe")
 	cmd.Dir = a.larpDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(
-		`cmd.exe /d /c "powershell -NoProfile -ExecutionPolicy Bypass -File "%s"%s & pause"`, script, extra)}
+	attr.CmdLine = `cmd.exe /d /c "` + line + `"`
+	cmd.SysProcAttr = attr
 	if err := cmd.Start(); err != nil {
 		a.setStatus("Could not start LARP", shorten(err.Error(), 110), -1)
 		return
 	}
-	a.update(func(s *state) {
-		s.running, s.title, s.sub = true, "LARP is running ("+series+")", "Close the console window when you are done."
-	})
+	a.update(func(s *state) { s.running, s.title, s.sub = true, "LARP is running ("+series+")", sub })
 	go func() {
 		_ = cmd.Wait()
+		if tmpCmd != "" {
+			os.Remove(tmpCmd)
+		}
 		a.update(func(s *state) { s.running, s.title, s.sub = false, "Ready to play", "" })
 	}()
 }
@@ -1205,8 +1357,17 @@ func fatal(msg string) {
 }
 
 func main() {
-	if _, _, e := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(u16(`Local\LarpLauncherSingleton`)))); e == syscall.Errno(183) {
-		return // already running
+	restarted := len(os.Args) > 1 && os.Args[1] == "--restarted"
+	for try := 0; ; try++ {
+		h, _, e := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(u16(`Local\LarpLauncherSingleton`))))
+		if e != syscall.Errno(183) {
+			break // we own it now (kept open for the process lifetime)
+		}
+		syscall.CloseHandle(syscall.Handle(h))
+		if !restarted || try >= 24 {
+			return // already running
+		}
+		time.Sleep(250 * time.Millisecond) // self-update: wait for the old instance to exit
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -1216,6 +1377,7 @@ func main() {
 		exe = r
 	}
 	exeDir := filepath.Dir(exe)
+	_ = os.Remove(exe + ".old") // leftover from a launcher self-update
 
 	pSetProcessDPIAware.Call()
 	pCoInitializeEx.Call(0, 2) // STA, needed by the folder dialog
@@ -1231,8 +1393,8 @@ func main() {
 			ResponseHeaderTimeout: 30 * time.Second,
 		}},
 	}
-	ser, skip := loadSettings(exeDir)
-	a.st = state{title: "Starting…", progress: -1, series: ser, skipIntro: skip}
+	ser, skip, dbg := loadSettings(exeDir)
+	a.st = state{title: "Starting…", progress: -1, series: ser, skipIntro: skip, debug: dbg}
 	theApp = a
 
 	dc, _, _ := pGetDC.Call(0)
@@ -1269,8 +1431,11 @@ func main() {
 	a.lay.btn[5] = rc{ax, row1, ax + half, row1 + a.sc(38)}
 	a.lay.btn[6] = rc{ax + half + a.sc(8), row1, ax + 2*half + a.sc(8), row1 + a.sc(38)}
 	a.lay.btn[9] = rc{bx, row1, bx + a.sc(260), row1 + a.sc(38)}
+	a.lay.btn[10] = rc{bx, row1 + a.sc(46), bx + a.sc(260), row1 + a.sc(84)}
 	a.lay.btn[1] = rc{cx, row1, cx + a.sc(260), row1 + a.sc(38)}
 	a.lay.btn[2] = rc{cx, row1 + a.sc(46), cx + a.sc(260), row1 + a.sc(84)}
+	a.lay.btn[11] = rc{a.sc(415), 0, a.sc(525), a.sc(36)}
+	a.lay.btn[12] = rc{a.sc(52), hero + a.sc(142), a.sc(52) + a.sc(320), hero + a.sc(142) + a.sc(40)}
 	a.lay.btn[7] = rc{a.sc(215), 0, a.sc(305), a.sc(36)}
 	a.lay.btn[8] = rc{a.sc(305), 0, a.sc(415), a.sc(36)}
 	cw, ch := a.sc(46), a.sc(36)

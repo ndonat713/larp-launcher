@@ -247,3 +247,73 @@ func TestRealAssetNames(t *testing.T) {
 		t.Fatalf("update: %+v", a)
 	}
 }
+
+func TestTransformCmd(t *testing.T) {
+	in := "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0bin\\launch.ps1\" -SeriesS %*\r\npause\r\n"
+	got := transformCmd(in, true, true)
+	if got != in {
+		t.Fatalf("skip+debug must be unchanged: %q", got)
+	}
+	got = transformCmd(in, true, false)
+	want := "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0bin\\launch.ps1\" -SeriesS %*\r\n"
+	if got != want {
+		t.Fatalf("no debug: %q", got)
+	}
+	got = transformCmd(in, false, true)
+	want = "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0bin\\launch.ps1\" -SeriesS -Intro %*\r\npause\r\n"
+	if got != want {
+		t.Fatalf("intro: %q", got)
+	}
+	// no %*, LF only, already has -Intro, inline pause
+	if g := transformCmd("powershell -File x\\launch.ps1 & pause", false, false); g != "powershell -File x\\launch.ps1 -Intro" {
+		t.Fatalf("inline: %q", g)
+	}
+	if g := transformCmd("powershell -File launch.ps1 -Intro %*", false, true); g != "powershell -File launch.ps1 -Intro %*" {
+		t.Fatalf("dup intro: %q", g)
+	}
+}
+
+func TestFindSeriesCmd(t *testing.T) {
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "Series-X.cmd"), []byte("x"), 0o644)
+	if filepath.Base(findSeriesCmd(d, "X")) != "Series-X.cmd" || findSeriesCmd(d, "S") != "" {
+		t.Fatal("findSeriesCmd")
+	}
+}
+
+func TestLauncherUpdate(t *testing.T) {
+	zp := makeZip(t, map[string]string{"readme.txt": "r", "LarpLauncher.exe": "NEWEXE"})
+	zdata, _ := os.ReadFile(zp)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/z" {
+			w.Write(zdata)
+		} else {
+			w.Write([]byte("RAWEXE"))
+		}
+	}))
+	defer srv.Close()
+
+	rels := []Release{
+		{Tag: "v1.0.0", Assets: []Asset{{Name: "LarpLauncher.zip"}}},
+		{Tag: "launcher-v1.2.0", Assets: []Asset{{Name: "LarpLauncher.zip"}}},
+		{Tag: "v9.9.9", Prerelease: true, Assets: []Asset{{Name: "LarpLauncher.zip"}}},
+		{Tag: "v1.3.0", Assets: []Asset{{Name: "larp-v1.3.0-windows-nvidia-FULL.zip"}}},
+	}
+	r, v, a := latestLauncher(rels)
+	if r == nil || v.String() != "v1.2.0" || a == nil {
+		t.Fatalf("latestLauncher: %v %v", r, v)
+	}
+
+	for _, c := range []struct{ name, path, want string }{{"LarpLauncher.zip", "/z", "NEWEXE"}, {"LarpLauncher.exe", "/e", "RAWEXE"}} {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "LarpLauncher.exe")
+		os.WriteFile(exe, []byte("OLD"), 0o644)
+		as := &Asset{Name: c.name, URL: srv.URL + c.path}
+		if err := installLauncherUpdate(context.Background(), srv.Client(), exe, as, nil); err != nil {
+			t.Fatal(err)
+		}
+		if read(t, exe) != c.want || read(t, exe+".old") != "OLD" {
+			t.Fatalf("swap wrong for %s", c.name)
+		}
+	}
+}
