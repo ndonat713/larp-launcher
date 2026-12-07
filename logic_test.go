@@ -413,3 +413,149 @@ func readFileT(t *testing.T, name string) string {
 	}
 	return string(b)
 }
+
+func TestRepoFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/"+legacyRepo+"/releases" {
+			json.NewEncoder(w).Encode([]Release{{Tag: "v1.0.0"}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	apiBase = srv.URL
+	defer func() { apiBase = "https://api.github.com" }()
+	if defaultRepo != "larpcity/larp" {
+		t.Fatal("default repo must be the new owner")
+	}
+	rels, err := fetchReleasesFor(context.Background(), srv.Client(), Config{Repo: defaultRepo})
+	if err != nil || len(rels) != 1 {
+		t.Fatalf("fallback to legacy repo failed: %v %v", rels, err)
+	}
+	// a custom repo is not silently replaced
+	if _, err := fetchReleasesFor(context.Background(), srv.Client(), Config{Repo: "someone/else"}); err == nil {
+		t.Fatal("custom repo must not fall back")
+	}
+}
+
+func TestGPUVariants(t *testing.T) {
+	mk := func(tag string, names ...string) Release {
+		r := Release{Tag: tag}
+		for _, n := range names {
+			r.Assets = append(r.Assets, Asset{Name: n})
+		}
+		return r
+	}
+	rels := []Release{
+		mk("v1.2.0", "larp-v1.2.0-windows-FULL.zip", "larp-v1.2.0-windows-UPDATE.zip"), // no AMD build
+		mk("v1.2.1", "larp-v1.2.1-windows-FULL.zip", "larp-v1.2.1-windows-UPDATE.zip",
+			"larp-v1.2.1-windows-amd-FULL.zip", "larp-v1.2.1-windows-amd-UPDATE.zip"),
+		mk("v1.2.2", "larp-v1.2.2-windows-nvidia-FULL.zip", "larp-v1.2.2-windows-nvidia-UPDATE.zip",
+			"larp-v1.2.2-windows-amd-FULL.zip", "larp-v1.2.2-windows-amd-UPDATE.zip"),
+		mk("v1.2.3", "larp-v1.2.3-windows-FULL.zip", "larp-v1.2.3-windows-UPDATE.zip"), // NVIDIA only again
+	}
+	nv, amd := Config{Variant: "nvidia"}, Config{Variant: "amd"}
+
+	// fresh installs
+	ps, err := makePlans(Local{}, rels, nv)
+	if err != nil || ps[0].Version.String() != "v1.2.3" || ps[0].Asset.Name != "larp-v1.2.3-windows-FULL.zip" || ps[0].Variant != "nvidia" {
+		t.Fatalf("nvidia fresh: %+v %v", ps, err)
+	}
+	ps, err = makePlans(Local{}, rels, amd)
+	if err != nil || ps[0].Version.String() != "v1.2.2" || ps[0].Asset.Name != "larp-v1.2.2-windows-amd-FULL.zip" || ps[0].Variant != "amd" {
+		t.Fatalf("amd fresh must use the newest release that has an AMD build: %+v %v", ps, err)
+	}
+	// updates, step by step; AMD skips versions without an AMD package
+	cur, _ := parseVersion("v1.2.0")
+	ps, _ = makePlans(Local{HasVer: true, Ver: cur}, rels, amd)
+	if len(ps) != 2 || ps[0].Asset.Name != "larp-v1.2.1-windows-amd-UPDATE.zip" || ps[1].Asset.Name != "larp-v1.2.2-windows-amd-UPDATE.zip" {
+		t.Fatalf("amd updates: %+v", ps)
+	}
+	ps, _ = makePlans(Local{HasVer: true, Ver: cur}, rels, nv)
+	want := []string{"larp-v1.2.1-windows-UPDATE.zip", "larp-v1.2.2-windows-nvidia-UPDATE.zip", "larp-v1.2.3-windows-UPDATE.zip"}
+	if len(ps) != 3 {
+		t.Fatalf("nvidia updates: %+v", ps)
+	}
+	for i := range want {
+		if ps[i].Asset.Name != want[i] {
+			t.Fatalf("nvidia step %d: %s", i, ps[i].Asset.Name)
+		}
+	}
+	// AMD user with no AMD FULL package anywhere
+	if _, err := makePlans(Local{}, rels[:1], amd); err == nil || err.Error() != "No AMD FULL package found in the GitHub releases" {
+		t.Fatalf("amd without packages: %v", err)
+	}
+	// regex override for AMD
+	c := Config{Variant: "amd", FullAssetAmd: `amd-FULL\.zip$`}
+	if a := chooseAsset(rels[2], "full", c); a == nil || a.Name != "larp-v1.2.2-windows-amd-FULL.zip" {
+		t.Fatalf("amd regex: %+v", a)
+	}
+}
+
+func TestLocalVariant(t *testing.T) {
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "BUILD.txt"), []byte("LARP v1.2.1 - Windows (AMD) [Stable]\n"), 0o644)
+	if l := readLocal(d); l.Variant != "amd" || l.Ver.String() != "v1.2.1" {
+		t.Fatalf("from BUILD.txt: %+v", l)
+	}
+	d = t.TempDir()
+	os.WriteFile(filepath.Join(d, "BUILD.txt"), []byte("LARP v1.1.11 - Windows (NVIDIA) [Stable]\n"), 0o644)
+	if l := readLocal(d); l.Variant != "nvidia" {
+		t.Fatalf("nvidia title: %+v", l)
+	}
+	d = t.TempDir()
+	os.WriteFile(filepath.Join(d, ".launcher-version"), []byte("v1.2.2|amd"), 0o644)
+	if l := readLocal(d); l.Variant != "amd" || l.Ver.String() != "v1.2.2" || !l.HasVer {
+		t.Fatalf("from marker: %+v", l)
+	}
+	d = t.TempDir()
+	os.WriteFile(filepath.Join(d, ".launcher-version"), []byte("v1.2.2"), 0o644) // old marker format
+	if l := readLocal(d); l.Variant != "" || l.Ver.String() != "v1.2.2" {
+		t.Fatalf("old marker: %+v", l)
+	}
+}
+
+func TestGPUDetection(t *testing.T) {
+	cases := []struct {
+		items []string
+		want  string
+	}{
+		{[]string{"PCI\\VEN_10DE&DEV_2684", "NVIDIA GeForce RTX 4090"}, "nvidia"},
+		{[]string{"PCI\\VEN_1002&DEV_744C", "AMD Radeon RX 7900 XTX"}, "amd"},
+		{[]string{"PCI\\VEN_1002&DEV_1638", "AMD Radeon(TM) Graphics", "PCI\\VEN_10DE&DEV_2520", "NVIDIA GeForce RTX 3060 Laptop GPU"}, "nvidia"},
+		{[]string{"PCI\\VEN_8086&DEV_9A49", "Intel(R) Iris(R) Xe Graphics"}, ""},
+		{nil, ""},
+	}
+	for _, c := range cases {
+		if got := gpuFromAdapters(c.items); got != c.want {
+			t.Errorf("%v: got %q want %q", c.items, got, c.want)
+		}
+	}
+	defer setGPUPref("auto")
+	setGPUPref("auto")
+	if effectiveVariant("amd") != "amd" || effectiveVariant("nvidia") != "nvidia" || effectiveVariant("") != "nvidia" {
+		t.Fatal("auto")
+	}
+	setGPUPref("amd")
+	if effectiveVariant("nvidia") != "amd" {
+		t.Fatal("manual amd")
+	}
+	setGPUPref("nvidia")
+	if effectiveVariant("amd") != "nvidia" {
+		t.Fatal("manual nvidia")
+	}
+	setGPUPref("junk")
+	if getGPUPref() != "auto" {
+		t.Fatal("junk pref")
+	}
+}
+
+func TestConfigDefaults(t *testing.T) {
+	c := loadConfig(t.TempDir())
+	if c.Repo != "larpcity/larp" || c.LauncherRepo != "ndonat713/larp-launcher" {
+		t.Fatalf("defaults: %+v", c)
+	}
+	if launcherVersion != "1.1.0" {
+		t.Fatalf("launcher version %s", launcherVersion)
+	}
+}

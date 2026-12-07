@@ -19,13 +19,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultRepo = "gamingwithhomie/larp"
-	userAgent   = "LarpLauncher/1.0"
-	larpDirName = "Larp"
+	defaultRepo = "larpcity/larp"
+	// Old owner name: used as a fallback while the old name keeps working.
+	legacyRepo = "gamingwithhomie/larp"
+	// Default source of launcher self-updates.
+	defaultLauncherRepo = "ndonat713/larp-launcher"
+	userAgent           = "LarpLauncher/1.0"
+	larpDirName         = "Larp"
 )
 
 var apiBase = "https://api.github.com"
@@ -37,17 +42,34 @@ type Config struct {
 	Repo        string `json:"repo"`
 	FullAsset   string `json:"fullAsset"`   // regex matched against asset names
 	UpdateAsset string `json:"updateAsset"` // regex matched against asset names
-	// GitHub repo ("owner/name") whose releases carry the launcher itself. Empty = not set up yet.
+	// AMD packages (same idea as above, used when the AMD variant is selected).
+	FullAssetAmd   string `json:"fullAssetAmd"`
+	UpdateAssetAmd string `json:"updateAssetAmd"`
+	// GitHub repo ("owner/name") whose releases carry the launcher itself.
 	LauncherRepo string `json:"launcherRepo"`
+
+	// Variant is chosen at runtime (not read from launcher.json): "nvidia" (default) or "amd".
+	Variant string `json:"-"`
+}
+
+// variant returns "amd" or "nvidia" (anything else counts as nvidia).
+func (c Config) variant() string {
+	if c.Variant == "amd" {
+		return "amd"
+	}
+	return "nvidia"
 }
 
 func loadConfig(exeDir string) Config {
-	c := Config{Repo: defaultRepo}
+	c := Config{Repo: defaultRepo, LauncherRepo: defaultLauncherRepo}
 	if b, err := os.ReadFile(filepath.Join(exeDir, "launcher.json")); err == nil {
 		_ = json.Unmarshal(b, &c)
 	}
 	if strings.TrimSpace(c.Repo) == "" {
 		c.Repo = defaultRepo
+	}
+	if strings.TrimSpace(c.LauncherRepo) == "" {
+		c.LauncherRepo = defaultLauncherRepo
 	}
 	return c
 }
@@ -132,7 +154,11 @@ type Local struct {
 	HasVer bool
 	Ver    Version
 	Info   BuildInfo
+	// Variant of the installed build: "nvidia", "amd" or "" (unknown).
+	Variant string
 }
+
+var variantTitleRe = regexp.MustCompile(`(?i)\((nvidia|amd)\)`)
 
 func readLocal(larpDir string) Local {
 	var l Local
@@ -142,13 +168,23 @@ func readLocal(larpDir string) Local {
 	if b, err := os.ReadFile(filepath.Join(larpDir, "BUILD.txt")); err == nil {
 		l.Info = parseBuild(string(b))
 		l.Ver, l.HasVer = l.Info.Version, l.Info.HasVersion
+		if m := variantTitleRe.FindStringSubmatch(l.Info.Title); m != nil {
+			l.Variant = strings.ToLower(m[1])
+		}
+	}
+	// Marker written by the launcher after each install: "<tag>|<variant>".
+	marker := ""
+	if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
+		marker = strings.TrimSpace(string(b))
+	}
+	mTag, mVar, _ := strings.Cut(marker, "|")
+	if l.Variant == "" && (mVar == "nvidia" || mVar == "amd") {
+		l.Variant = mVar
 	}
 	// Fallback only when BUILD.txt is missing or has no version: marker written after installs.
 	if !l.HasVer {
-		if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
-			if mv, ok := parseVersion(string(b)); ok {
-				l.Ver, l.HasVer = mv, true
-			}
+		if mv, ok := parseVersion(mTag); ok {
+			l.Ver, l.HasVer = mv, true
 		}
 	}
 	return l
@@ -196,10 +232,22 @@ func fetchReleases(ctx context.Context, c *http.Client, repo string) ([]Release,
 	return rels, nil
 }
 
+// fetchReleasesFor loads the releases of cfg.Repo; with the default repo it falls
+// back to the legacy owner name if the new one cannot be read.
+func fetchReleasesFor(ctx context.Context, c *http.Client, cfg Config) ([]Release, error) {
+	rels, err := fetchReleases(ctx, c, cfg.Repo)
+	if err != nil && cfg.Repo == defaultRepo {
+		if r2, err2 := fetchReleases(ctx, c, legacyRepo); err2 == nil {
+			return r2, nil
+		}
+	}
+	return rels, err
+}
+
 var (
-	badWords  = []string{"linux", "proton", "amd", "source", "tooling", "symbols", "pdb"}
+	badWords  = []string{"linux", "proton", "source", "tooling", "symbols", "pdb"}
 	updWords  = []string{"update", "patch", "delta", "upd"}
-	skipRelRe = regexp.MustCompile(`(?i)\b(amd|linux|proton|test)\b`)
+	skipRelRe = regexp.MustCompile(`(?i)\b(linux|proton|test)\b`)
 )
 
 func hasAny(s string, words ...string) bool {
@@ -213,10 +261,21 @@ func hasAny(s string, words ...string) bool {
 
 // chooseAsset picks the FULL or UPDATE zip of a release. launcher.json regexes
 // win over the built-in name heuristics.
+//
+// GPU variants: AMD packages carry "amd" in their name (larp-v1.2.1-windows-amd-FULL.zip).
+// For NVIDIA, packages named "nvidia" and packages without any vendor name
+// (larp-v1.2.1-windows-FULL.zip) are accepted, AMD packages are never used.
 func chooseAsset(r Release, kind string, cfg Config) *Asset {
+	v := cfg.variant()
 	pat := cfg.FullAsset
 	if kind == "update" {
 		pat = cfg.UpdateAsset
+	}
+	if v == "amd" {
+		pat = cfg.FullAssetAmd
+		if kind == "update" {
+			pat = cfg.UpdateAssetAmd
+		}
 	}
 	if strings.TrimSpace(pat) != "" {
 		re, err := regexp.Compile("(?i)" + pat)
@@ -235,6 +294,10 @@ func chooseAsset(r Release, kind string, cfg Config) *Asset {
 		a := &r.Assets[i]
 		n := strings.ToLower(a.Name)
 		if !strings.HasSuffix(n, ".zip") || hasAny(n, badWords...) {
+			continue
+		}
+		isAMD := strings.Contains(n, "amd")
+		if (v == "amd") != isAMD {
 			continue
 		}
 		isUpd := hasAny(n, updWords...)
@@ -309,6 +372,7 @@ type Plan struct {
 	Release *Release
 	Asset   *Asset
 	Version Version
+	Variant string // "nvidia" | "amd"
 	// Fallback: an update step that has no UPDATE package and would use the FULL package.
 	Fallback bool
 }
@@ -321,9 +385,9 @@ func makePlans(l Local, rels []Release, cfg Config) ([]Plan, error) {
 	if !l.HasVer {
 		r, v := pickLatest(rels, cfg, "full")
 		if r == nil {
-			return nil, kerr("err_no_full")
+			return nil, kerr("err_no_full", strings.ToUpper(cfg.variant()))
 		}
-		return []Plan{{Kind: "full", Release: r, Asset: chooseAsset(*r, "full", cfg), Version: v}}, nil
+		return []Plan{{Kind: "full", Release: r, Asset: chooseAsset(*r, "full", cfg), Version: v, Variant: cfg.variant()}}, nil
 	}
 	var plans []Plan
 	for _, rv := range eligible(rels, cfg, "any") {
@@ -336,7 +400,7 @@ func makePlans(l Local, rels []Release, cfg Config) ([]Plan, error) {
 			a, fallback = chooseAsset(*rv.r, "full", cfg), true
 		}
 		if a != nil {
-			plans = append(plans, Plan{Kind: "update", Release: rv.r, Asset: a, Version: rv.v, Fallback: fallback})
+			plans = append(plans, Plan{Kind: "update", Release: rv.r, Asset: a, Version: rv.v, Variant: cfg.variant(), Fallback: fallback})
 		}
 	}
 	return plans, nil
@@ -627,7 +691,7 @@ func installPlan(ctx context.Context, c *http.Client, exeDir string, p Plan, pha
 	if err := os.MkdirAll(larpDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(larpDir, ".launcher-version"), []byte(p.Release.Tag), 0o644)
+	return os.WriteFile(filepath.Join(larpDir, ".launcher-version"), []byte(p.Release.Tag+"|"+p.Variant), 0o644)
 }
 
 func cleanupTemp(exeDir string) {
@@ -761,7 +825,7 @@ func findSeriesCmd(larpDir, series string) string {
 
 // ---------------------------------------------------------------- launcher self-update
 
-var launcherVersion = "1.0.0" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
+var launcherVersion = "1.1.0" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
 
 var launcherTagRe = regexp.MustCompile(`(\d{1,3}\.\d{1,4}\.\d{1,4})`)
 
@@ -871,4 +935,53 @@ func extractExeFromZip(zipPath, dest string) error {
 		os.Remove(dest)
 	}
 	return err
+}
+
+// ---------------------------------------------------------------- GPU preference
+
+var gpuPref atomic.Value // "auto" | "nvidia" | "amd"
+
+func init() { gpuPref.Store("auto") }
+
+func setGPUPref(v string) {
+	if v != "nvidia" && v != "amd" {
+		v = "auto"
+	}
+	gpuPref.Store(v)
+}
+
+func getGPUPref() string { return gpuPref.Load().(string) }
+
+// effectiveVariant: the user's choice, or the detected GPU ("amd"/"nvidia"/"" = unknown -> nvidia).
+func effectiveVariant(detected string) string {
+	switch p := getGPUPref(); p {
+	case "nvidia", "amd":
+		return p
+	}
+	if detected == "amd" {
+		return "amd"
+	}
+	return "nvidia"
+}
+
+// gpuFromAdapters decides from a list of adapter descriptions / hardware ids.
+// NVIDIA wins when both are present (laptops with an AMD iGPU and an NVIDIA dGPU).
+func gpuFromAdapters(items []string) string {
+	nv, amd := false, false
+	for _, it := range items {
+		u := strings.ToUpper(it)
+		switch {
+		case strings.Contains(u, "VEN_10DE") || strings.Contains(u, "NVIDIA") || strings.Contains(u, "GEFORCE"):
+			nv = true
+		case strings.Contains(u, "VEN_1002") || strings.Contains(u, "RADEON") || strings.Contains(u, "AMD"):
+			amd = true
+		}
+	}
+	switch {
+	case nv:
+		return "nvidia"
+	case amd:
+		return "amd"
+	}
+	return ""
 }

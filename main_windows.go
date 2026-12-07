@@ -250,7 +250,7 @@ type state struct {
 
 type layout struct {
 	W, H, heroH int32
-	btn         [17]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl)
+	btn         [20]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl), 17-19 GPU auto/nvidia/amd
 }
 
 type fonts struct{ title, tag, h1, body, small, btn, btnS, tbar, tbarB uintptr }
@@ -271,7 +271,8 @@ type app struct {
 	stockBrush, nullPen, palmBrush, whitePen uintptr
 
 	hover, pressed int
-	tab            int // 0 = home, 1 = settings, 2 = launcher (UI thread only)
+	detectedGPU    string // "nvidia" | "amd" | ""
+	tab            int    // 0 = home, 1 = settings, 2 = launcher (UI thread only)
 	tracking       bool
 	browseCh       chan string
 	askCh          chan bool
@@ -611,6 +612,18 @@ func (a *app) drawPanel(hdc uintptr, st state) {
 		lab(tr("lbl_tools"), a.lay.btn[1].l)
 		a.seg(hdc, 5, "SERIES X", st.series != "S", enabled)
 		a.seg(hdc, 6, "SERIES S", st.series == "S", enabled)
+		det := tr("gpu_unknown")
+		switch a.detectedGPU {
+		case "nvidia":
+			det = "NVIDIA"
+		case "amd":
+			det = "AMD"
+		}
+		a.text(hdc, tr("lbl_gpu", det), a.f.tbarB, colDim, rc{a.lay.btn[17].l, hy + a.sc(92), a.lay.btn[17].l + a.sc(300), hy + a.sc(112)}, dtLeft|dtSingle|dtNoClip, a.sc(2))
+		pref := getGPUPref()
+		a.seg(hdc, 17, tr("gpu_auto"), pref == "auto", enabled)
+		a.seg(hdc, 18, "NVIDIA", pref == "nvidia", enabled)
+		a.seg(hdc, 19, "AMD", pref == "amd", enabled)
 		a.checkbox(hdc, 9, tr("chk_skip_intro"), st.skipIntro, enabled)
 		a.checkbox(hdc, 10, tr("chk_debug"), st.debug, enabled)
 		a.button(hdc, 1, tr("btn_game_folder"), a.f.tbarB, enabled, false)
@@ -761,7 +774,7 @@ func (a *app) visible(i int) bool {
 	switch i {
 	case 0:
 		return a.tab == 0
-	case 1, 2, 5, 6, 9, 10:
+	case 1, 2, 5, 6, 9, 10, 17, 18, 19:
 		return a.tab == 1
 	case 12, 13, 14, 15, 16:
 		return a.tab == 2
@@ -848,6 +861,13 @@ func (a *app) click(i int) {
 		} else {
 			a.checkLauncher()
 		}
+	case 17, 18, 19:
+		if !idle {
+			return
+		}
+		setGPUPref([]string{"auto", "nvidia", "amd"}[i-17])
+		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
+		a.refresh()
 	case 13, 14, 15, 16:
 		setLang(langs[i-13].Code)
 		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
@@ -1027,6 +1047,49 @@ func (a *app) refreshLocalInfo() {
 	a.update(func(s *state) { s.buildLine, s.shaderLine = line, l.Info.Shader })
 }
 
+// detectGPU reads the display adapters from the registry (no external tools).
+// Returns "nvidia", "amd" or "" when unknown.
+func detectGPU() string {
+	const classPath = `SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}`
+	var root syscall.Handle
+	if syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, syscall.StringToUTF16Ptr(classPath), 0, syscall.KEY_READ, &root) != nil {
+		return ""
+	}
+	defer syscall.RegCloseKey(root)
+	regStr := func(k syscall.Handle, name string) string {
+		var typ, n uint32
+		p := syscall.StringToUTF16Ptr(name)
+		if syscall.RegQueryValueEx(k, p, nil, &typ, nil, &n) != nil || n == 0 || typ != syscall.REG_SZ {
+			return ""
+		}
+		buf := make([]uint16, n/2+1)
+		n = uint32(len(buf) * 2)
+		if syscall.RegQueryValueEx(k, p, nil, &typ, (*byte)(unsafe.Pointer(&buf[0])), &n) != nil {
+			return ""
+		}
+		return syscall.UTF16ToString(buf)
+	}
+	var items []string
+	for i := uint32(0); i < 64; i++ {
+		var name [256]uint16
+		n := uint32(len(name))
+		if syscall.RegEnumKeyEx(root, i, &name[0], &n, nil, nil, nil, nil) != nil {
+			break
+		}
+		sub := syscall.UTF16ToString(name[:n])
+		if len(sub) != 4 {
+			continue
+		}
+		var k syscall.Handle
+		if syscall.RegOpenKeyEx(root, syscall.StringToUTF16Ptr(sub), 0, syscall.KEY_READ, &k) != nil {
+			continue
+		}
+		items = append(items, regStr(k, "MatchingDeviceId"), regStr(k, "DriverDesc"))
+		syscall.RegCloseKey(k)
+	}
+	return gpuFromAdapters(items)
+}
+
 // relocalize re-renders texts after a language change.
 func (a *app) relocalize() {
 	a.refreshLocalInfo()
@@ -1052,9 +1115,9 @@ func (a *app) findLaunchScript() string {
 	return ""
 }
 
-// launcher-settings.txt: "series=X|S", "skipIntro=1|0", "debug=1|0", "lang=en|hu|de|pl" (legacy: a lone "X"/"S").
-func loadSettings(exeDir string) (series string, skipIntro, debug bool, lang string) {
-	series, lang = "X", "en"
+// launcher-settings.txt: "series=X|S", "skipIntro=1|0", "debug=1|0", "lang=en|hu|de|pl", "gpu=auto|nvidia|amd" (legacy: a lone "X"/"S").
+func loadSettings(exeDir string) (series string, skipIntro, debug bool, lang, gpu string) {
+	series, lang, gpu = "X", "en", "auto"
 	b, err := os.ReadFile(filepath.Join(exeDir, "launcher-settings.txt"))
 	if err != nil {
 		return
@@ -1080,6 +1143,8 @@ func loadSettings(exeDir string) (series string, skipIntro, debug bool, lang str
 			debug = v == "1" || strings.EqualFold(v, "true")
 		case "lang":
 			lang = strings.ToLower(v)
+		case "gpu":
+			gpu = strings.ToLower(v)
 		}
 	}
 	return
@@ -1093,7 +1158,7 @@ func saveSettings(exeDir, series string, skipIntro, debug bool) {
 		return "0"
 	}
 	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"),
-		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\n"), 0o644)
+		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\ngpu="+getGPUPref()+"\r\n"), 0o644)
 }
 
 func (a *app) checkLauncher() {
@@ -1195,17 +1260,32 @@ func (a *app) pipeline() {
 
 	a.setStatus(tr("st_checking"), tr("st_contacting"), -1)
 	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
-	rels, err := fetchReleases(ctx, a.client, a.cfg.Repo)
+	rels, err := fetchReleasesFor(ctx, a.client, a.cfg)
 	cancel()
+	cfgV := a.cfg
+	cfgV.Variant = effectiveVariant(a.detectedGPU)
+	if err == nil && local.HasVer && local.Variant != "" && local.Variant != cfgV.Variant {
+		// The installed build is for the other GPU vendor: ask before switching.
+		a.setStatus(tr("st_decision"), tr("st_variant_sub"), -1)
+		inst, sel := strings.ToUpper(local.Variant), strings.ToUpper(cfgV.Variant)
+		if a.askYesNo(tr("dlg_variant", inst, sel, sel, inst)) {
+			local = Local{} // fresh FULL install of the selected variant
+		} else {
+			cfgV.Variant = local.Variant
+			setGPUPref(local.Variant) // remember the choice so we do not ask again
+			snap := a.snapshot()
+			saveSettings(a.exeDir, snap.series, snap.skipIntro, snap.debug)
+		}
+	}
 	var plans []Plan
 	if err == nil {
-		plans, err = makePlans(local, rels, a.cfg)
+		plans, err = makePlans(local, rels, cfgV)
 	}
 	canPlay := a.findLaunchScript() != ""
 	note := ""
 	if err == nil && len(plans) == 0 && !canPlay {
 		// BUILD.txt says we're current, but the launch script is missing: reinstall FULL.
-		plans, err = makePlans(Local{}, rels, a.cfg)
+		plans, err = makePlans(Local{}, rels, cfgV)
 	}
 	if err != nil {
 		if !canPlay {
@@ -1483,10 +1563,12 @@ func main() {
 			ResponseHeaderTimeout: 30 * time.Second,
 		}},
 	}
-	ser, skip, dbg, lng := loadSettings(exeDir)
+	ser, skip, dbg, lng, gp := loadSettings(exeDir)
 	setLang(lng)
+	setGPUPref(gp)
 	a.st = state{title: tr("st_starting"), progress: -1, series: ser, skipIntro: skip, debug: dbg}
 	theApp = a
+	a.detectedGPU = detectGPU()
 
 	dc, _, _ := pGetDC.Call(0)
 	dpi, _, _ := pGetDeviceCaps.Call(dc, 88) // LOGPIXELSX
@@ -1528,6 +1610,11 @@ func main() {
 	a.lay.btn[2] = rc{cx, row1 + a.sc(46), cx + a.sc(260), row1 + a.sc(84)}
 	a.lay.btn[11] = rc{a.sc(495), 0, a.sc(645), a.sc(36)}
 	a.lay.btn[12] = rc{a.sc(52), hero + a.sc(142), a.sc(52) + a.sc(440), hero + a.sc(142) + a.sc(40)}
+	gw := a.sc(82)
+	gy := hero + a.sc(116)
+	a.lay.btn[17] = rc{ax, gy, ax + gw, gy + a.sc(30)}
+	a.lay.btn[18] = rc{ax + gw + a.sc(7), gy, ax + 2*gw + a.sc(7), gy + a.sc(30)}
+	a.lay.btn[19] = rc{ax + 2*gw + a.sc(14), gy, ax + 3*gw + a.sc(14), gy + a.sc(30)}
 	lx1, lx2, lw2 := a.sc(560), a.sc(748), a.sc(180)
 	a.lay.btn[13] = rc{lx1, row1, lx1 + lw2, row1 + a.sc(38)}
 	a.lay.btn[14] = rc{lx2, row1, lx2 + lw2, row1 + a.sc(38)}

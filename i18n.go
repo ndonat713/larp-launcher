@@ -100,6 +100,17 @@ var table = map[string][4]string{
 	"btn_game_folder":   {"GAME FOLDER", "JÁTÉKMAPPA", "SPIELORDNER", "FOLDER GRY"},
 	"btn_check_updates": {"CHECK FOR UPDATES", "FRISSÍTÉSEK KERESÉSE", "NACH UPDATES SUCHEN", "SPRAWDŹ AKTUALIZACJE"},
 
+	"lbl_gpu":        {"GPU (detected: %s)", "VIDEÓKÁRTYA (észlelt: %s)", "GPU (erkannt: %s)", "GPU (wykryto: %s)"},
+	"gpu_unknown":    {"unknown", "ismeretlen", "unbekannt", "nieznany"},
+	"gpu_auto":       {"AUTO", "AUTO", "AUTO", "AUTO"},
+	"st_variant_sub": {"The selected GPU variant differs from the installed build.", "A kiválasztott videókártya-változat eltér a telepített buildtől.", "Die gewählte GPU-Variante weicht vom installierten Build ab.", "Wybrany wariant GPU różni się od zainstalowanej wersji."},
+	"dlg_variant": {
+		"The installed build is for %s, but your GPU setting selects %s.\n\nYes: install the %s FULL package now\nNo: keep the installed build and keep updating the %s version",
+		"A telepített build %s kártyához való, de a videókártya-beállítás %s.\n\nIgen: a(z) %s FULL csomag telepítése most\nNem: a telepített build megtartása, a frissítések a(z) %s változathoz",
+		"Der installierte Build ist für %s, aber die GPU-Einstellung wählt %s.\n\nJa: %s-FULL-Paket jetzt installieren\nNein: installierten Build behalten und weiter die %s-Version aktualisieren",
+		"Zainstalowana wersja jest dla %s, ale ustawienie GPU wybiera %s.\n\nTak: zainstaluj teraz pakiet %s FULL\nNie: zachowaj zainstalowaną wersję i aktualizuj ją dalej jako %s",
+	},
+
 	// ---- launcher tab
 	"lbl_language":       {"LANGUAGE", "NYELV", "SPRACHE", "JĘZYK"},
 	"l_version":          {"Version %s", "Verzió: %s", "Version %s", "Wersja: %s"},
@@ -177,7 +188,7 @@ var table = map[string][4]string{
 	"err_rate_limit":         {"GitHub rate limit reached, try again later", "A GitHub kérésszám-korlátja elérve, próbáld később", "GitHub-Anfragelimit erreicht, versuche es später erneut", "Osiągnięto limit zapytań GitHub, spróbuj później"},
 	"err_github_http":        {"GitHub API returned HTTP %d", "A GitHub API HTTP %d hibakódot adott", "Die GitHub-API lieferte HTTP %d", "API GitHub zwróciło HTTP %d"},
 	"err_github_bad":         {"Bad response from GitHub: %s", "Hibás válasz a GitHubtól: %s", "Ungültige Antwort von GitHub: %s", "Nieprawidłowa odpowiedź z GitHub: %s"},
-	"err_no_full":            {"No Windows FULL package found in the GitHub releases", "Nem található Windows FULL csomag a GitHub kiadásai között", "Kein Windows-FULL-Paket in den GitHub-Releases gefunden", "Nie znaleziono pakietu Windows FULL w wydaniach GitHub"},
+	"err_no_full":            {"No %s FULL package found in the GitHub releases", "Nem található %s FULL csomag a GitHub kiadásai között", "Kein %s-FULL-Paket in den GitHub-Releases gefunden", "Nie znaleziono pakietu %s FULL w wydaniach GitHub"},
 	"err_dl_failed":          {"Download failed: %s", "A letöltés sikertelen: %s", "Download fehlgeschlagen: %s", "Pobieranie nie powiodło się: %s"},
 	"err_dl_http":            {"Download failed: HTTP %d", "A letöltés sikertelen: HTTP %d", "Download fehlgeschlagen: HTTP %d", "Pobieranie nie powiodło się: HTTP %d"},
 	"err_dl_interrupted":     {"Download interrupted: %s", "A letöltés megszakadt: %s", "Download unterbrochen: %s", "Pobieranie przerwane: %s"},
