@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -111,6 +110,7 @@ const (
 	wmTimer       = 0x0113
 	wmAppRefresh  = 0x8001
 	wmAppBrowse   = 0x8002
+	wmAppAsk      = 0x8003
 
 	htClient  = 1
 	htCaption = 2
@@ -243,19 +243,22 @@ type state struct {
 	busy, running, isErr        bool
 	buildLine, shaderLine, game string
 	series                      string // "X" or "S"
-	skipIntro                   bool
+	skipIntro, debug            bool
+	lStatus, lAvail             string // launcher tab
+	lBusy                       bool
 }
 
 type layout struct {
 	W, H, heroH int32
-	btn         [10]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox
+	btn         [17]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl)
 }
 
-type fonts struct{ title, tag, h1, body, small, btn, tbar, tbarB uintptr }
+type fonts struct{ title, tag, h1, body, small, btn, btnS, tbar, tbarB uintptr }
 
 type app struct {
 	hwnd    uintptr
-	exeDir  string
+	exeDir  string // where the launcher exe and its settings live
+	root    string // parent of the Larp folder (= exeDir, or its parent if the exe sits inside a Larp folder)
 	larpDir string
 	cfg     Config
 	client  *http.Client
@@ -268,12 +271,30 @@ type app struct {
 	stockBrush, nullPen, palmBrush, whitePen uintptr
 
 	hover, pressed int
-	tab            int // 0 = home, 1 = settings (UI thread only)
+	tab            int // 0 = home, 1 = settings, 2 = launcher (UI thread only)
 	tracking       bool
 	browseCh       chan string
+	askCh          chan bool
+	askText        string // guarded by mu
 
-	mu sync.Mutex
-	st state
+	mu   sync.Mutex
+	st   state
+	lNew *launcherUpdate
+}
+
+type launcherUpdate struct {
+	asset *Asset
+	ver   Version
+}
+
+func tabOf(i int) int {
+	switch i {
+	case 8:
+		return 1
+	case 11:
+		return 2
+	}
+	return 0
 }
 
 var theApp *app
@@ -437,7 +458,7 @@ func (a *app) drawHero(hdc uintptr, st state) {
 	sh.l, sh.t = sh.l+a.sc(5), sh.t+a.sc(5)
 	a.text(hdc, "LARP", a.f.title, colPink, sh, dtLeft|dtSingle|dtNoClip, a.sc(6))
 	a.text(hdc, "LARP", a.f.title, colText, big, dtLeft|dtSingle|dtNoClip, a.sc(6))
-	a.text(hdc, "WELCOME TO VICE CITY", a.f.tag, rgb(255, 214, 235), rc{a.sc(58), a.sc(236), a.sc(560), a.sc(266)}, dtLeft|dtSingle|dtNoClip, a.sc(7))
+	a.text(hdc, tr("tagline"), a.f.tag, rgb(255, 214, 235), rc{a.sc(58), a.sc(236), a.sc(560), a.sc(266)}, dtLeft|dtSingle|dtNoClip, a.sc(7))
 }
 
 func (a *app) hot(i int, enabled bool) bool { return enabled && a.hover == i }
@@ -559,26 +580,44 @@ func (a *app) drawPanel(hdc uintptr, st state) {
 	lw := x0 + barW + a.sc(40)
 	enabled := !st.busy && !st.running
 
+	if a.tab == 2 {
+		right := a.sc(520)
+		a.text(hdc, "LARP Launcher", a.f.h1, colText, rc{x0, hy + a.sc(22), right, hy + a.sc(60)}, dtLeft|dtSingle|dtNoPrefix, 0)
+		a.text(hdc, tr("l_version", launcherVersion), a.f.body, colSub, rc{x0, hy + a.sc(62), right, hy + a.sc(86)}, dtLeft|dtSingle|dtNoPrefix, 0)
+		src := tr("l_src_unset")
+		if a.cfg.LauncherRepo != "" {
+			src = tr("l_src", a.cfg.LauncherRepo)
+		}
+		a.text(hdc, src, a.f.small, colDim, rc{x0, hy + a.sc(90), right, hy + a.sc(110)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		a.text(hdc, st.lStatus, a.f.body, colSub, rc{x0, hy + a.sc(110), right, hy + a.sc(134)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		lbl := tr("btn_check_launcher")
+		if st.lAvail != "" {
+			lbl = tr("btn_update_to", st.lAvail)
+		}
+		a.button(hdc, 12, lbl, a.f.tbarB, enabled && !st.lBusy, false)
+		// language selector (always enabled)
+		a.text(hdc, tr("lbl_language"), a.f.tbarB, colDim, rc{a.lay.btn[13].l, hy + a.sc(22), a.lay.btn[13].l + a.sc(260), hy + a.sc(42)}, dtLeft|dtSingle|dtNoClip, a.sc(2))
+		for k, l := range langs {
+			a.seg(hdc, 13+k, l.Name, getLang() == l.Code, true)
+		}
+		return
+	}
 	if a.tab == 1 {
 		lab := func(s string, x int32) {
 			a.text(hdc, s, a.f.tbarB, colDim, rc{x, hy + a.sc(22), x + a.sc(260), hy + a.sc(42)}, dtLeft|dtSingle|dtNoClip, a.sc(2))
 		}
-		lab("EDITION", a.lay.btn[5].l)
-		lab("INTRO", a.lay.btn[9].l)
-		lab("TOOLS", a.lay.btn[1].l)
+		lab(tr("lbl_edition"), a.lay.btn[5].l)
+		lab(tr("lbl_launch_opts"), a.lay.btn[9].l)
+		lab(tr("lbl_tools"), a.lay.btn[1].l)
 		a.seg(hdc, 5, "SERIES X", st.series != "S", enabled)
 		a.seg(hdc, 6, "SERIES S", st.series == "S", enabled)
-		a.checkbox(hdc, 9, "Skip intro", st.skipIntro, enabled)
-		hint := "Intro is skipped on launch."
-		if !st.skipIntro {
-			hint = "Launches with the -Intro switch."
-		}
-		a.text(hdc, hint, a.f.small, colDim, rc{a.lay.btn[9].l, hy + a.sc(94), a.lay.btn[9].l + a.sc(260), hy + a.sc(116)}, dtLeft|dtSingle|dtNoPrefix, 0)
-		a.button(hdc, 1, "GAME FOLDER", a.f.tbarB, enabled, false)
-		a.button(hdc, 2, "CHECK FOR UPDATES", a.f.tbarB, enabled, false)
-		g := "Game folder: not set"
+		a.checkbox(hdc, 9, tr("chk_skip_intro"), st.skipIntro, enabled)
+		a.checkbox(hdc, 10, tr("chk_debug"), st.debug, enabled)
+		a.button(hdc, 1, tr("btn_game_folder"), a.f.tbarB, enabled, false)
+		a.button(hdc, 2, tr("btn_check_updates"), a.f.tbarB, enabled, false)
+		g := tr("game_folder_unset")
 		if st.game != "" {
-			g = "Game folder: " + st.game
+			g = tr("game_folder", st.game)
 		}
 		a.text(hdc, st.buildLine, a.f.small, colDim, rc{x0, hy + a.sc(150), W - x0, hy + a.sc(170)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
 		a.text(hdc, g, a.f.small, colDim, rc{x0, hy + a.sc(170), W - x0, hy + a.sc(190)}, dtLeft|dtSingle|dtNoPrefix|dtPathEllips, 0)
@@ -613,24 +652,28 @@ func (a *app) drawPanel(hdc uintptr, st state) {
 	y := hy + a.sc(128)
 	a.text(hdc, st.buildLine, a.f.small, colDim, rc{x0, y, lw, y + a.sc(20)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
 	if st.shaderLine != "" {
-		a.text(hdc, "Shader cache impact: "+st.shaderLine, a.f.small, colDim, rc{x0, y + a.sc(20), lw, y + a.sc(40)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		a.text(hdc, tr("shader_impact", st.shaderLine), a.f.small, colDim, rc{x0, y + a.sc(20), lw, y + a.sc(40)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
 	}
-	g := "Game folder: not set"
+	g := tr("game_folder_unset")
 	if st.game != "" {
-		g = "Game folder: " + st.game
+		g = tr("game_folder", st.game)
 	}
 	a.text(hdc, g, a.f.small, colDim, rc{x0, y + a.sc(40), lw, y + a.sc(60)}, dtLeft|dtSingle|dtNoPrefix|dtPathEllips, 0)
 
-	label := "PLAY"
+	label := tr("btn_play")
 	switch {
 	case st.running:
-		label = "RUNNING"
+		label = tr("btn_running")
 	case st.busy:
-		label = "PLEASE WAIT"
+		label = tr("btn_wait")
 	case st.isErr:
-		label = "RETRY"
+		label = tr("btn_retry")
 	}
-	a.button(hdc, 0, label, a.f.btn, enabled, true)
+	bf := a.f.btn
+	if len([]rune(label)) > 8 {
+		bf = a.f.btnS
+	}
+	a.button(hdc, 0, label, bf, enabled, true)
 	ed := "Series X"
 	if st.series == "S" {
 		ed = "Series S"
@@ -653,20 +696,23 @@ func max32(a, b int32) int32 {
 
 func (a *app) drawTitlebar(hdc uintptr) {
 	a.text(hdc, "LARP LAUNCHER", a.f.tbarB, rgb(240, 228, 255), rc{a.sc(20), a.sc(10), a.sc(400), a.sc(32)}, dtLeft|dtSingle|dtNoClip, a.sc(3))
-	for _, i := range []int{7, 8} {
+	for _, i := range []int{7, 8, 11} {
 		r := a.lay.btn[i]
-		lbl := "HOME"
-		if i == 8 {
-			lbl = "SETTINGS"
+		lbl := tr("tab_home")
+		switch i {
+		case 8:
+			lbl = tr("tab_settings")
+		case 11:
+			lbl = tr("tab_launcher")
 		}
 		col := colSub
-		if a.tab == i-7 {
+		if a.tab == tabOf(i) {
 			col = colText
 		} else if a.hover == i {
 			col = rgb(235, 225, 255)
 		}
 		a.text(hdc, lbl, a.f.tbarB, col, r, dtCenter|dtVCenter|dtSingle|dtNoPrefix, a.sc(2))
-		if a.tab == i-7 {
+		if a.tab == tabOf(i) {
 			grad(hdc, rc{r.l + a.sc(10), r.b - a.sc(3), r.r - a.sc(10), r.b}, colPink, colOrange, false)
 		}
 	}
@@ -715,8 +761,10 @@ func (a *app) visible(i int) bool {
 	switch i {
 	case 0:
 		return a.tab == 0
-	case 1, 2, 5, 6, 9:
+	case 1, 2, 5, 6, 9, 10:
 		return a.tab == 1
+	case 12, 13, 14, 15, 16:
+		return a.tab == 2
 	}
 	return true
 }
@@ -752,9 +800,9 @@ func (a *app) click(i int) {
 		if !idle {
 			return
 		}
-		if p := browseFolder(a.hwnd, "Select your game folder"); p != "" {
+		if p := browseFolder(a.hwnd, tr("st_select_folder")); p != "" {
 			if err := writeGameDir(a.larpDir, p); err != nil {
-				a.setStatus("Could not save game folder", shorten(err.Error(), 110), -1)
+				a.setStatus(tr("st_folder_save_fail"), errText(err), -1)
 			} else {
 				a.refreshGameDir()
 			}
@@ -773,18 +821,37 @@ func (a *app) click(i int) {
 		if i == 6 {
 			sel = "S"
 		}
-		saveSettings(a.exeDir, sel, st.skipIntro)
+		saveSettings(a.exeDir, sel, st.skipIntro, st.debug)
 		a.update(func(s *state) { s.series = sel })
 	case 9:
 		if !idle {
 			return
 		}
-		saveSettings(a.exeDir, st.series, !st.skipIntro)
+		saveSettings(a.exeDir, st.series, !st.skipIntro, st.debug)
 		a.update(func(s *state) { s.skipIntro = !s.skipIntro })
-	case 7, 8:
-		a.tab = i - 7
+	case 10:
+		if !idle {
+			return
+		}
+		saveSettings(a.exeDir, st.series, st.skipIntro, !st.debug)
+		a.update(func(s *state) { s.debug = !s.debug })
+	case 7, 8, 11:
+		a.tab = tabOf(i)
 		a.hover = -1
 		a.refresh()
+	case 12:
+		if !idle || st.lBusy {
+			return
+		}
+		if st.lAvail != "" {
+			a.applyLauncherUpdate()
+		} else {
+			a.checkLauncher()
+		}
+	case 13, 14, 15, 16:
+		setLang(langs[i-13].Code)
+		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
+		a.relocalize()
 	case 3:
 		pShowWindow.Call(a.hwnd, swMinimize)
 	case 4:
@@ -873,9 +940,19 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		a.refresh()
 		return 0
 	case wmAppBrowse:
-		p := browseFolder(hwnd, "Select your game folder")
+		p := browseFolder(hwnd, tr("st_select_folder"))
 		select {
 		case a.browseCh <- p:
+		default:
+		}
+		return 0
+	case wmAppAsk:
+		a.mu.Lock()
+		txt := a.askText
+		a.mu.Unlock()
+		r, _, _ := pMessageBox.Call(hwnd, uintptr(unsafe.Pointer(u16(txt))), uintptr(unsafe.Pointer(u16("LARP Launcher"))), 0x4|0x20|0x10000) // YESNO | ICONQUESTION | SETFOREGROUND
+		select {
+		case a.askCh <- r == 6: // IDYES
 		default:
 		}
 		return 0
@@ -903,6 +980,24 @@ func browseFolder(owner uintptr, title string) string {
 	return syscall.UTF16ToString(buf)
 }
 
+// askYesNo is called from the worker goroutine: the box runs on the UI thread.
+func (a *app) askYesNo(text string) bool {
+	select {
+	case <-a.askCh:
+	default:
+	}
+	a.mu.Lock()
+	a.askText = text
+	a.mu.Unlock()
+	pPostMessage.Call(a.hwnd, wmAppAsk, 0, 0)
+	select {
+	case v := <-a.askCh:
+		return v
+	case <-a.ctx.Done():
+		return false
+	}
+}
+
 // askFolder is called from the worker goroutine: the dialog runs on the UI thread.
 func (a *app) askFolder() string {
 	select {
@@ -922,7 +1017,7 @@ func (a *app) askFolder() string {
 
 func (a *app) refreshLocalInfo() {
 	l := readLocal(a.larpDir)
-	line := "LARP is not installed yet"
+	line := tr("not_installed")
 	switch {
 	case l.Info.Title != "":
 		line = l.Info.Title
@@ -930,6 +1025,17 @@ func (a *app) refreshLocalInfo() {
 		line = "LARP " + l.Ver.String()
 	}
 	a.update(func(s *state) { s.buildLine, s.shaderLine = line, l.Info.Shader })
+}
+
+// relocalize re-renders texts after a language change.
+func (a *app) relocalize() {
+	a.refreshLocalInfo()
+	a.update(func(s *state) {
+		s.lStatus = ""
+		if !s.busy && !s.running && !s.isErr {
+			s.title, s.sub = tr("st_ready"), ""
+		}
+	})
 }
 
 func (a *app) refreshGameDir() {
@@ -946,9 +1052,9 @@ func (a *app) findLaunchScript() string {
 	return ""
 }
 
-// launcher-settings.txt: "series=X|S" and "skipIntro=1|0" (legacy: a lone "X"/"S").
-func loadSettings(exeDir string) (series string, skipIntro bool) {
-	series, skipIntro = "X", true
+// launcher-settings.txt: "series=X|S", "skipIntro=1|0", "debug=1|0", "lang=en|hu|de|pl" (legacy: a lone "X"/"S").
+func loadSettings(exeDir string) (series string, skipIntro, debug bool, lang string) {
+	series, lang = "X", "en"
 	b, err := os.ReadFile(filepath.Join(exeDir, "launcher-settings.txt"))
 	if err != nil {
 		return
@@ -969,18 +1075,94 @@ func loadSettings(exeDir string) (series string, skipIntro bool) {
 				series = "S"
 			}
 		case "skipintro":
-			skipIntro = v != "0" && !strings.EqualFold(v, "false")
+			skipIntro = v == "1" || strings.EqualFold(v, "true")
+		case "debug":
+			debug = v == "1" || strings.EqualFold(v, "true")
+		case "lang":
+			lang = strings.ToLower(v)
 		}
 	}
 	return
 }
 
-func saveSettings(exeDir, series string, skipIntro bool) {
-	v := "0"
-	if skipIntro {
-		v = "1"
+func saveSettings(exeDir, series string, skipIntro, debug bool) {
+	b2s := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
 	}
-	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"), []byte("series="+series+"\r\nskipIntro="+v+"\r\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"),
+		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\n"), 0o644)
+}
+
+func (a *app) checkLauncher() {
+	repo := a.cfg.LauncherRepo
+	if repo == "" {
+		a.update(func(s *state) { s.lStatus = tr("l_no_source") })
+		return
+	}
+	a.update(func(s *state) { s.lBusy, s.lStatus = true, tr("l_checking") })
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+		defer cancel()
+		rels, err := fetchReleases(ctx, a.client, repo)
+		if err != nil {
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, errText(err) })
+			return
+		}
+		r, v, as := latestLauncher(rels)
+		cur, _ := parseVersion(launcherVersion)
+		switch {
+		case r == nil:
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, tr("l_none") })
+		case cur.Less(v):
+			a.update(func(s *state) {
+				a.lNew = &launcherUpdate{asset: as, ver: v}
+				s.lBusy, s.lAvail, s.lStatus = false, v.String(), tr("l_avail", v.String())
+			})
+		default:
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, tr("l_uptodate") })
+		}
+	}()
+}
+
+func (a *app) applyLauncherUpdate() {
+	a.mu.Lock()
+	u := a.lNew
+	a.mu.Unlock()
+	if u == nil {
+		return
+	}
+	a.update(func(s *state) { s.lBusy, s.lStatus = true, tr("l_downloading", u.ver.String()) })
+	go func() {
+		exe, err := os.Executable()
+		if err == nil {
+			var last time.Time
+			err = installLauncherUpdate(a.ctx, a.client, exe, u.asset, func(d, t int64) {
+				if time.Since(last) < 150*time.Millisecond && d != t {
+					return
+				}
+				last = time.Now()
+				msg := tr("l_dl_bytes", fmtBytes(d))
+				if t > 0 {
+					msg = tr("l_dl_pct", int(float64(d)/float64(t)*100))
+				}
+				a.update(func(s *state) { s.lStatus = msg })
+			})
+		}
+		if err != nil {
+			a.update(func(s *state) { s.lBusy, s.lStatus = false, tr("l_failed", errText(err)) })
+			return
+		}
+		cmd := exec.Command(exe, "--restarted")
+		cmd.Dir = a.exeDir
+		if err := cmd.Start(); err != nil {
+			a.update(func(s *state) { s.lBusy, s.lAvail, s.lStatus = false, "", tr("l_done") })
+			return
+		}
+		pPostMessage.Call(a.hwnd, 0x0010, 0, 0) // WM_CLOSE
+	}()
 }
 
 func (a *app) startPipeline() {
@@ -997,79 +1179,103 @@ func (a *app) startPipeline() {
 func (a *app) fail(err error) {
 	a.update(func(s *state) {
 		s.busy, s.isErr, s.progress = false, true, -1
-		s.title, s.sub = "Something went wrong", shorten(err.Error(), 120)
+		s.title, s.sub = tr("st_error"), errText(err)
 	})
 }
 
 func (a *app) pipeline() {
 	defer func() {
 		if r := recover(); r != nil {
-			a.fail(fmt.Errorf("internal error: %v", r))
+			a.fail(kerr("err_internal", fmt.Sprint(r)))
 		}
 	}()
-	cleanupTemp(a.exeDir)
+	cleanupTemp(a.root)
 	a.refreshLocalInfo()
 	local := readLocal(a.larpDir)
 
-	a.setStatus("Checking for updates", "Contacting GitHub…", -1)
+	a.setStatus(tr("st_checking"), tr("st_contacting"), -1)
 	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 	rels, err := fetchReleases(ctx, a.client, a.cfg.Repo)
 	cancel()
-	var plan Plan
+	var plans []Plan
 	if err == nil {
-		plan, err = makePlan(local, rels, a.cfg)
+		plans, err = makePlans(local, rels, a.cfg)
 	}
 	canPlay := a.findLaunchScript() != ""
 	note := ""
-	if err == nil && plan.Kind == "none" && !canPlay {
-		// BUILD.txt says we're current, but larp.exe is missing: reinstall FULL.
-		plan, err = makePlan(Local{}, rels, a.cfg)
+	if err == nil && len(plans) == 0 && !canPlay {
+		// BUILD.txt says we're current, but the launch script is missing: reinstall FULL.
+		plans, err = makePlans(Local{}, rels, a.cfg)
 	}
 	if err != nil {
 		if !canPlay {
 			a.fail(err)
 			return
 		}
-		note = "Couldn't check for updates: " + shorten(err.Error(), 70)
-		plan = Plan{Kind: "none"}
+		note = tr("st_no_check", errText(err))
+		plans = nil
 	}
 
-	title := "Ready to play"
-	if plan.Kind != "none" {
-		if ierr := a.install(plan); ierr != nil {
-			if plan.Kind == "update" && canPlay {
-				note = "Update failed: " + shorten(ierr.Error(), 80)
-				title = "Ready to play (not updated)"
-			} else {
-				a.fail(ierr)
-				return
+	title := tr("st_ready")
+	if len(plans) > 0 {
+		// Step by step: every version after the installed one, oldest first.
+		done := 0
+		var ierr error
+		stopped := ""
+		for i, p := range plans {
+			if p.Kind == "update" && p.Fallback {
+				size := ""
+				if p.Asset != nil && p.Asset.Size > 0 {
+					size = " (" + fmtBytes(p.Asset.Size) + ")"
+				}
+				a.setStatus(tr("st_decision"), tr("st_decision_sub", p.Version.String()), -1)
+				if !a.askYesNo(tr("dlg_fallback", p.Version.String(), size)) {
+					stopped = p.Version.String()
+					break
+				}
 			}
-		} else if plan.Kind == "full" {
-			title = "Installation complete"
-		} else {
-			title = "Update complete - " + plan.Version.String()
+			if ierr = a.install(p, i+1, len(plans)); ierr != nil {
+				break
+			}
+			done++
+			a.refreshLocalInfo()
 		}
-		a.refreshLocalInfo()
+		last := plans[len(plans)-1]
+		switch {
+		case stopped != "":
+			note = tr("st_stopped", stopped)
+			title = tr("st_ready_partial")
+		case ierr != nil && canPlay && plans[0].Kind == "update":
+			note = tr("st_upd_failed", plans[done].Version.String(), errText(ierr))
+			title = tr("st_ready_partial")
+		case ierr != nil:
+			a.fail(ierr)
+			return
+		case last.Kind == "full":
+			title = tr("st_install_done")
+		default:
+			title = tr("st_update_done", last.Version.String())
+		}
 	} else if note == "" {
-		note = "LARP is up to date."
+		note = tr("st_uptodate")
 	}
 
 	_ = ensureGameDirFile(a.larpDir)
 	dir := readGameDir(a.larpDir)
 	if dir == "" || !isDir(dir) {
-		a.setStatus("Select your game folder", "Choose the folder where the game is installed.", -1)
+		a.setStatus(tr("st_select_folder"), tr("st_select_folder_sub"), -1)
 		if p := a.askFolder(); p != "" {
 			if err := writeGameDir(a.larpDir, p); err != nil {
-				note = "Could not save game folder: " + shorten(err.Error(), 70)
+				note = tr("note_folder_save_fail", errText(err))
 			}
 		} else {
-			note = "No game folder selected yet - use GAME FOLDER to set it."
+			note = tr("st_folder_none")
 		}
 	}
 	a.refreshGameDir()
 
 	if a.findLaunchScript() == "" {
-		a.fail(errors.New("Larp\\bin\\launch.ps1 was not found after installing"))
+		a.fail(kerr("err_no_launch"))
 		return
 	}
 	a.update(func(s *state) {
@@ -1078,23 +1284,27 @@ func (a *app) pipeline() {
 	})
 }
 
-func (a *app) install(p Plan) error {
-	verb := "Installing LARP "
+func (a *app) install(p Plan, idx, n int) error {
+	verbKey := "inst_installing"
 	if p.Kind == "update" {
-		verb = "Updating LARP to "
+		verbKey = "inst_updating"
 	}
-	a.setStatus(verb+p.Version.String(), "Preparing download…", -1)
+	step := ""
+	if n > 1 {
+		step = fmt.Sprintf(" (%d/%d)", idx, n)
+	}
+	a.setStatus(tr(verbKey, p.Version.String(), step), tr("inst_preparing"), -1)
 	var last time.Time
 	var lastBytes int64
 	var speed float64
 	phase := "download"
-	return installPlan(a.ctx, a.client, a.exeDir, p,
+	return installPlan(a.ctx, a.client, a.root, p,
 		func(ph string) {
 			phase, last = ph, time.Time{}
 			if ph == "extract" {
-				a.setStatus("Installing files", "Extracting…", 0)
+				a.setStatus(tr("inst_installing_files", p.Version.String(), step), tr("inst_extracting"), 0)
 			} else {
-				a.setStatus("Downloading "+p.Version.String(), "Starting download…", -1)
+				a.setStatus(tr("inst_downloading", p.Version.String(), step), tr("inst_starting"), -1)
 			}
 		},
 		func(done, total int64) {
@@ -1120,11 +1330,11 @@ func (a *app) install(p Plan) error {
 			var sub string
 			switch {
 			case phase == "extract":
-				sub = fmt.Sprintf("Extracting…  %d%%", int(frac*100))
+				sub = tr("inst_extracting_pct", int(frac*100))
 			case total > 0:
-				sub = fmt.Sprintf("%s / %s   ·   %s/s   ·   %d%%", fmtBytes(done), fmtBytes(total), fmtBytes(int64(speed)), int(frac*100))
+				sub = tr("dl_progress", fmtBytes(done), fmtBytes(total), fmtBytes(int64(speed)), int(frac*100))
 			default:
-				sub = fmt.Sprintf("%s   ·   %s/s", fmtBytes(done), fmtBytes(int64(speed)))
+				sub = tr("dl_progress_nototal", fmtBytes(done), fmtBytes(int64(speed)))
 			}
 			a.update(func(s *state) { s.sub, s.progress = sub, frac })
 		})
@@ -1138,13 +1348,13 @@ func (a *app) play() {
 	}
 	_ = ensureGameDirFile(a.larpDir)
 	if g := readGameDir(a.larpDir); g == "" || !isDir(g) {
-		p := browseFolder(a.hwnd, "Select your game folder")
+		p := browseFolder(a.hwnd, tr("st_select_folder"))
 		if p == "" {
-			a.setStatus("Select your game folder", "The game folder is required before launching.", -1)
+			a.setStatus(tr("st_select_folder"), tr("play_need_folder"), -1)
 			return
 		}
 		if err := writeGameDir(a.larpDir, p); err != nil {
-			a.setStatus("Could not save game folder", shorten(err.Error(), 110), -1)
+			a.setStatus(tr("st_folder_save_fail"), errText(err), -1)
 			return
 		}
 		a.refreshGameDir()
@@ -1159,20 +1369,48 @@ func (a *app) play() {
 	if !snap.skipIntro {
 		extra += " -Intro"
 	}
+	sub := ""
+	attr := &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	if snap.debug {
+		attr = &syscall.SysProcAttr{}
+		sub = tr("play_running_sub")
+	}
+	var line, tmpCmd string
+	if src := findSeriesCmd(a.larpDir, snap.series); src != "" {
+		// Use the current series-x/s.cmd, adapted to the launcher options.
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			a.setStatus(tr("play_read_fail", filepath.Base(src)), errText(err), -1)
+			return
+		}
+		tmpCmd = filepath.Join(a.larpDir, ".launcher-run.cmd")
+		if err := os.WriteFile(tmpCmd, []byte(transformCmd(string(raw), snap.skipIntro, snap.debug)), 0o644); err != nil {
+			a.setStatus(tr("play_prep_fail"), errText(err), -1)
+			return
+		}
+		line = `"` + tmpCmd + `"`
+	} else {
+		// Fallback when the .cmd file is missing: the same command built in.
+		line = `powershell -NoProfile -ExecutionPolicy Bypass -File "` + script + `"` + extra
+		if snap.debug {
+			line += " & pause"
+		}
+	}
 	cmd := exec.Command("cmd.exe")
 	cmd.Dir = a.larpDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(
-		`cmd.exe /d /c "powershell -NoProfile -ExecutionPolicy Bypass -File "%s"%s & pause"`, script, extra)}
+	attr.CmdLine = `cmd.exe /d /c "` + line + `"`
+	cmd.SysProcAttr = attr
 	if err := cmd.Start(); err != nil {
-		a.setStatus("Could not start LARP", shorten(err.Error(), 110), -1)
+		a.setStatus(tr("play_start_fail"), errText(err), -1)
 		return
 	}
-	a.update(func(s *state) {
-		s.running, s.title, s.sub = true, "LARP is running ("+series+")", "Close the console window when you are done."
-	})
+	a.update(func(s *state) { s.running, s.title, s.sub = true, tr("play_running", series), sub })
 	go func() {
 		_ = cmd.Wait()
-		a.update(func(s *state) { s.running, s.title, s.sub = false, "Ready to play", "" })
+		if tmpCmd != "" {
+			os.Remove(tmpCmd)
+		}
+		a.update(func(s *state) { s.running, s.title, s.sub = false, tr("st_ready"), "" })
 	}()
 }
 
@@ -1205,25 +1443,39 @@ func fatal(msg string) {
 }
 
 func main() {
-	if _, _, e := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(u16(`Local\LarpLauncherSingleton`)))); e == syscall.Errno(183) {
-		return // already running
+	restarted := len(os.Args) > 1 && os.Args[1] == "--restarted"
+	for try := 0; ; try++ {
+		h, _, e := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(u16(`Local\LarpLauncherSingleton`))))
+		if e != syscall.Errno(183) {
+			break // we own it now (kept open for the process lifetime)
+		}
+		syscall.CloseHandle(syscall.Handle(h))
+		if !restarted || try >= 24 {
+			return // already running
+		}
+		time.Sleep(250 * time.Millisecond) // self-update: wait for the old instance to exit
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		fatal("Cannot determine launcher location: " + err.Error())
+		fatal(tr("fatal_location", err.Error()))
 	}
 	if r, e := filepath.EvalSymlinks(exe); e == nil {
 		exe = r
 	}
 	exeDir := filepath.Dir(exe)
+	_ = os.Remove(exe + ".old") // leftover from a launcher self-update
+	root := exeDir
+	if strings.EqualFold(filepath.Base(exeDir), larpDirName) {
+		root = filepath.Dir(exeDir) // exe was put inside the Larp folder: don't nest Larp/Larp
+	}
 
 	pSetProcessDPIAware.Call()
 	pCoInitializeEx.Call(0, 2) // STA, needed by the folder dialog
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &app{
-		exeDir: exeDir, larpDir: filepath.Join(exeDir, larpDirName), cfg: loadConfig(exeDir),
-		ctx: ctx, cancel: cancel, hover: -1, pressed: -1, browseCh: make(chan string, 1),
+		exeDir: exeDir, root: root, larpDir: filepath.Join(root, larpDirName), cfg: loadConfig(exeDir),
+		ctx: ctx, cancel: cancel, hover: -1, pressed: -1, browseCh: make(chan string, 1), askCh: make(chan bool, 1),
 		client: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
@@ -1231,8 +1483,9 @@ func main() {
 			ResponseHeaderTimeout: 30 * time.Second,
 		}},
 	}
-	ser, skip := loadSettings(exeDir)
-	a.st = state{title: "Starting…", progress: -1, series: ser, skipIntro: skip}
+	ser, skip, dbg, lng := loadSettings(exeDir)
+	setLang(lng)
+	a.st = state{title: tr("st_starting"), progress: -1, series: ser, skipIntro: skip, debug: dbg}
 	theApp = a
 
 	dc, _, _ := pGetDC.Call(0)
@@ -1250,6 +1503,7 @@ func main() {
 		body:  a.mkFont(15, 400, "Segoe UI"),
 		small: a.mkFont(13, 400, "Segoe UI"),
 		btn:   a.mkFont(28, 900, "Segoe UI Black"),
+		btnS:  a.mkFont(20, 900, "Segoe UI Black"),
 		tbar:  a.mkFont(12, 400, "Segoe UI"),
 		tbarB: a.mkFont(12, 700, "Segoe UI"),
 	}
@@ -1269,10 +1523,18 @@ func main() {
 	a.lay.btn[5] = rc{ax, row1, ax + half, row1 + a.sc(38)}
 	a.lay.btn[6] = rc{ax + half + a.sc(8), row1, ax + 2*half + a.sc(8), row1 + a.sc(38)}
 	a.lay.btn[9] = rc{bx, row1, bx + a.sc(260), row1 + a.sc(38)}
+	a.lay.btn[10] = rc{bx, row1 + a.sc(46), bx + a.sc(260), row1 + a.sc(84)}
 	a.lay.btn[1] = rc{cx, row1, cx + a.sc(260), row1 + a.sc(38)}
 	a.lay.btn[2] = rc{cx, row1 + a.sc(46), cx + a.sc(260), row1 + a.sc(84)}
-	a.lay.btn[7] = rc{a.sc(215), 0, a.sc(305), a.sc(36)}
-	a.lay.btn[8] = rc{a.sc(305), 0, a.sc(415), a.sc(36)}
+	a.lay.btn[11] = rc{a.sc(495), 0, a.sc(645), a.sc(36)}
+	a.lay.btn[12] = rc{a.sc(52), hero + a.sc(142), a.sc(52) + a.sc(440), hero + a.sc(142) + a.sc(40)}
+	lx1, lx2, lw2 := a.sc(560), a.sc(748), a.sc(180)
+	a.lay.btn[13] = rc{lx1, row1, lx1 + lw2, row1 + a.sc(38)}
+	a.lay.btn[14] = rc{lx2, row1, lx2 + lw2, row1 + a.sc(38)}
+	a.lay.btn[15] = rc{lx1, row1 + a.sc(46), lx1 + lw2, row1 + a.sc(84)}
+	a.lay.btn[16] = rc{lx2, row1 + a.sc(46), lx2 + lw2, row1 + a.sc(84)}
+	a.lay.btn[7] = rc{a.sc(215), 0, a.sc(325), a.sc(36)}
+	a.lay.btn[8] = rc{a.sc(325), 0, a.sc(495), a.sc(36)}
 	cw, ch := a.sc(46), a.sc(36)
 	a.lay.btn[4] = rc{W - cw, 0, W, ch}
 	a.lay.btn[3] = rc{W - 2*cw, 0, W - cw, ch}
@@ -1286,7 +1548,7 @@ func main() {
 		icon: icon, iconSm: icon, cursor: cursor, className: cls,
 	}
 	if r, _, e := pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
-		fatal("RegisterClass failed: " + e.Error())
+		fatal(tr("fatal_class", e.Error()))
 	}
 	sw, _, _ := pGetSystemMetrics.Call(0)
 	sh, _, _ := pGetSystemMetrics.Call(1)
@@ -1300,7 +1562,7 @@ func main() {
 	hwnd, _, e := pCreateWindowEx.Call(wsExAppWindow, uintptr(unsafe.Pointer(cls)), uintptr(unsafe.Pointer(u16("LARP Launcher"))),
 		wsPopup|wsSysMenu|wsMinimizeBox, uintptr(x), uintptr(y), uintptr(W), uintptr(H), 0, 0, hinst, 0)
 	if hwnd == 0 {
-		fatal("CreateWindow failed: " + e.Error())
+		fatal(tr("fatal_window", e.Error()))
 	}
 	a.hwnd = hwnd
 	pSendMessage.Call(hwnd, 0x0080, 1, icon) // WM_SETICON big

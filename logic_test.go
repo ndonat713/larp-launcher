@@ -71,26 +71,68 @@ func TestPlan(t *testing.T) {
 	v1111, _ := parseVersion("v1.1.11")
 	v1112, _ := parseVersion("v1.1.12")
 
-	p, err := makePlan(Local{}, rels, cfg)
-	if err != nil || p.Kind != "full" || p.Release.Tag != "v1.1.12" || p.Asset.Name != "larp-windows-nvidia-full.zip" {
-		t.Fatalf("fresh install: %+v %v", p, err)
+	ps, err := makePlans(Local{}, rels, cfg)
+	if err != nil || len(ps) != 1 || ps[0].Kind != "full" || ps[0].Release.Tag != "v1.1.12" || ps[0].Asset.Name != "larp-windows-nvidia-full.zip" {
+		t.Fatalf("fresh install: %+v %v", ps, err)
 	}
-	p, _ = makePlan(Local{HasVer: true, Ver: v1111}, rels, cfg)
-	if p.Kind != "update" || p.Asset.Name != "larp-windows-nvidia-update.zip" || p.Release.Tag != "v1.1.12" {
-		t.Fatalf("update: %+v", p)
+	ps, _ = makePlans(Local{HasVer: true, Ver: v1111}, rels, cfg)
+	if len(ps) != 1 || ps[0].Kind != "update" || ps[0].Asset.Name != "larp-windows-nvidia-update.zip" || ps[0].Release.Tag != "v1.1.12" {
+		t.Fatalf("update: %+v", ps)
 	}
-	p, _ = makePlan(Local{HasVer: true, Ver: v1112}, rels, cfg)
-	if p.Kind != "none" {
-		t.Fatalf("up to date: %+v", p)
+	if ps, _ = makePlans(Local{HasVer: true, Ver: v1112}, rels, cfg); len(ps) != 0 {
+		t.Fatalf("up to date: %+v", ps)
 	}
-	if _, err := makePlan(Local{}, []Release{{Tag: "v1.0.0", Assets: []Asset{{Name: "larp.exe"}}}}, cfg); err == nil {
+	if _, err := makePlans(Local{}, []Release{{Tag: "v1.0.0", Assets: []Asset{{Name: "larp.exe"}}}}, cfg); err == nil {
 		t.Fatal("expected error when no full package exists")
 	}
-	// launcher.json override
 	cfg.FullAsset = `amd-full\.zip$`
-	p, _ = makePlan(Local{}, rels, cfg)
-	if p.Asset == nil || p.Asset.Name != "larp-windows-amd-full.zip" {
-		t.Fatalf("regex override: %+v", p)
+	ps, _ = makePlans(Local{}, rels, cfg)
+	if len(ps) != 1 || ps[0].Asset == nil || ps[0].Asset.Name != "larp-windows-amd-full.zip" {
+		t.Fatalf("regex override: %+v", ps)
+	}
+}
+
+func TestStepwiseUpdates(t *testing.T) {
+	mk := func(tag string) Release {
+		return Release{Tag: tag, Assets: []Asset{{Name: "larp-" + tag + "-windows-nvidia-FULL.zip"}, {Name: "larp-" + tag + "-windows-nvidia-UPDATE.zip"}}}
+	}
+	// deliberately unordered, with a duplicate, a gap (no v1.1.9), a pre-release and a release without update asset
+	rels := []Release{mk("v1.1.12"), mk("v1.1.8"), mk("v1.1.11"), mk("v1.1.10"), mk("v1.1.10"),
+		{Tag: "v1.1.13", Assets: []Asset{{Name: "larp-v1.1.13-windows-nvidia-FULL.zip"}}},
+		{Tag: "v1.1.14", Prerelease: true, Assets: []Asset{{Name: "x-UPDATE.zip"}}}}
+	cur, _ := parseVersion("v1.1.8")
+	ps, err := makePlans(Local{HasVer: true, Ver: cur}, rels, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, p := range ps {
+		got = append(got, p.Version.String()+":"+p.Asset.Name)
+	}
+	want := []string{
+		"v1.1.10:larp-v1.1.10-windows-nvidia-UPDATE.zip",
+		"v1.1.11:larp-v1.1.11-windows-nvidia-UPDATE.zip",
+		"v1.1.12:larp-v1.1.12-windows-nvidia-UPDATE.zip",
+		"v1.1.13:larp-v1.1.13-windows-nvidia-FULL.zip", // no update package -> FULL fallback
+	}
+	if len(got) != len(want) {
+		t.Fatalf("steps: %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("step %d: %s want %s", i, got[i], want[i])
+		}
+	}
+	for i, p := range ps {
+		if p.Fallback != (i == 3) {
+			t.Fatalf("step %d Fallback=%v", i, p.Fallback)
+		}
+	}
+	// from the middle
+	cur, _ = parseVersion("v1.1.11")
+	ps, _ = makePlans(Local{HasVer: true, Ver: cur}, rels, Config{})
+	if len(ps) != 2 || ps[0].Version.String() != "v1.1.12" {
+		t.Fatalf("from 1.1.11: %+v", ps)
 	}
 }
 
@@ -209,10 +251,11 @@ func TestInstallEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := makePlan(Local{}, rels, Config{})
-	if err != nil || p.Kind != "full" {
-		t.Fatalf("%+v %v", p, err)
+	ps, err := makePlans(Local{}, rels, Config{})
+	if err != nil || len(ps) != 1 || ps[0].Kind != "full" {
+		t.Fatalf("%+v %v", ps, err)
 	}
+	p := ps[0]
 	dir := t.TempDir()
 	var phases []string
 	var last int64
@@ -246,4 +289,127 @@ func TestRealAssetNames(t *testing.T) {
 	if a := chooseAsset(r, "update", Config{}); a == nil || a.Name != "larp-v1.1.11-windows-nvidia-UPDATE.zip" {
 		t.Fatalf("update: %+v", a)
 	}
+}
+
+func TestTransformCmd(t *testing.T) {
+	in := "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0bin\\launch.ps1\" -SeriesS %*\r\npause\r\n"
+	got := transformCmd(in, true, true)
+	if got != in {
+		t.Fatalf("skip+debug must be unchanged: %q", got)
+	}
+	got = transformCmd(in, true, false)
+	want := "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0bin\\launch.ps1\" -SeriesS %*\r\n"
+	if got != want {
+		t.Fatalf("no debug: %q", got)
+	}
+	got = transformCmd(in, false, true)
+	want = "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0bin\\launch.ps1\" -SeriesS -Intro %*\r\npause\r\n"
+	if got != want {
+		t.Fatalf("intro: %q", got)
+	}
+	// no %*, LF only, already has -Intro, inline pause
+	if g := transformCmd("powershell -File x\\launch.ps1 & pause", false, false); g != "powershell -File x\\launch.ps1 -Intro" {
+		t.Fatalf("inline: %q", g)
+	}
+	if g := transformCmd("powershell -File launch.ps1 -Intro %*", false, true); g != "powershell -File launch.ps1 -Intro %*" {
+		t.Fatalf("dup intro: %q", g)
+	}
+}
+
+func TestFindSeriesCmd(t *testing.T) {
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "Series-X.cmd"), []byte("x"), 0o644)
+	if filepath.Base(findSeriesCmd(d, "X")) != "Series-X.cmd" || findSeriesCmd(d, "S") != "" {
+		t.Fatal("findSeriesCmd")
+	}
+}
+
+func TestLauncherUpdate(t *testing.T) {
+	zp := makeZip(t, map[string]string{"readme.txt": "r", "LarpLauncher.exe": "NEWEXE"})
+	zdata, _ := os.ReadFile(zp)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/z" {
+			w.Write(zdata)
+		} else {
+			w.Write([]byte("RAWEXE"))
+		}
+	}))
+	defer srv.Close()
+
+	rels := []Release{
+		{Tag: "v1.0.0", Assets: []Asset{{Name: "LarpLauncher.zip"}}},
+		{Tag: "launcher-v1.2.0", Assets: []Asset{{Name: "LarpLauncher.zip"}}},
+		{Tag: "v9.9.9", Prerelease: true, Assets: []Asset{{Name: "LarpLauncher.zip"}}},
+		{Tag: "v1.3.0", Assets: []Asset{{Name: "larp-v1.3.0-windows-nvidia-FULL.zip"}}},
+	}
+	r, v, a := latestLauncher(rels)
+	if r == nil || v.String() != "v1.2.0" || a == nil {
+		t.Fatalf("latestLauncher: %v %v", r, v)
+	}
+
+	for _, c := range []struct{ name, path, want string }{{"LarpLauncher.zip", "/z", "NEWEXE"}, {"LarpLauncher.exe", "/e", "RAWEXE"}} {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "LarpLauncher.exe")
+		os.WriteFile(exe, []byte("OLD"), 0o644)
+		as := &Asset{Name: c.name, URL: srv.URL + c.path}
+		if err := installLauncherUpdate(context.Background(), srv.Client(), exe, as, nil); err != nil {
+			t.Fatal(err)
+		}
+		if read(t, exe) != c.want || read(t, exe+".old") != "OLD" {
+			t.Fatalf("swap wrong for %s", c.name)
+		}
+	}
+}
+
+func TestExtractWrapperFolders(t *testing.T) {
+	cases := map[string]map[string]string{
+		"package folder":   {"larp-v1.1.12-windows-nvidia-UPDATE/BUILD.txt": "B", "larp-v1.1.12-windows-nvidia-UPDATE/bin/a.dll": "A"},
+		"nested Larp":      {"Larp/Larp/BUILD.txt": "B", "Larp/Larp/bin/a.dll": "A"},
+		"wrapper + Larp":   {"pkg-larp-update/Larp/BUILD.txt": "B", "pkg-larp-update/Larp/bin/a.dll": "A"},
+		"plain Larp":       {"Larp/BUILD.txt": "B", "Larp/bin/a.dll": "A"},
+		"flat":             {"BUILD.txt": "B", "bin/a.dll": "A"},
+		"bin only":         {"bin/a.dll": "A"},
+		"Larp + root junk": {"Larp/BUILD.txt": "B", "Larp/bin/a.dll": "A", "README.txt": "r", "series-x.cmd": "c"},
+	}
+	for name, files := range cases {
+		dir := t.TempDir()
+		if err := extractZip(makeZip(t, files), dir, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if read(t, filepath.Join(dir, "Larp", "bin", "a.dll")) != "A" {
+			t.Errorf("%s: a.dll not at Larp/bin", name)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "Larp", "Larp")); err == nil {
+			t.Errorf("%s: nested Larp/Larp created", name)
+		}
+		ents, _ := os.ReadDir(filepath.Join(dir, "Larp"))
+		for _, e := range ents {
+			if e.IsDir() && e.Name() != "bin" {
+				t.Errorf("%s: unexpected folder %s inside Larp", name, e.Name())
+			}
+		}
+	}
+}
+
+func TestRootJunkIgnored(t *testing.T) {
+	dir := t.TempDir()
+	z := makeZip(t, map[string]string{"Larp/BUILD.txt": "B", "Larp/bin/a.dll": "A", "README.txt": "r"})
+	if err := extractZip(z, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "README.txt")); err == nil {
+		t.Fatal("root file outside Larp/ was extracted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Larp", "README.txt")); err == nil {
+		t.Fatal("root file ended up inside Larp/")
+	}
+}
+
+func readFileT(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
