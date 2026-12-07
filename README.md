@@ -1,5 +1,11 @@
 # LARP Launcher
 
+<p align="center">
+  <img src="assets/home.png" width="45%">
+  <img src="assets/settings.png" width="45%">
+  <img src="assets/launcher-settings.png" width="45%">
+</p>
+
 **[English](#english) | [Magyar](#magyar)**
 
 ---
