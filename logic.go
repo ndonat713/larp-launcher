@@ -825,7 +825,7 @@ func findSeriesCmd(larpDir, series string) string {
 
 // ---------------------------------------------------------------- launcher self-update
 
-var launcherVersion = "1.1.0" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
+var launcherVersion = "1.1.1" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
 
 var launcherTagRe = regexp.MustCompile(`(\d{1,3}\.\d{1,4}\.\d{1,4})`)
 
@@ -935,6 +935,19 @@ func extractExeFromZip(zipPath, dest string) error {
 		os.Remove(dest)
 	}
 	return err
+}
+
+// variantDecision says what to do when the installed build's GPU variant differs from
+// the wanted one: "none" (nothing to do), "ask" (pref is auto: ask the user) or
+// "switch" (the user chose the vendor explicitly: install that build, even if it is older).
+func variantDecision(localVariant, want, pref string) string {
+	if localVariant == "" || localVariant == want {
+		return "none"
+	}
+	if pref == "auto" {
+		return "ask"
+	}
+	return "switch"
 }
 
 // ---------------------------------------------------------------- GPU preference

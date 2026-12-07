@@ -45,7 +45,8 @@ Releases can contain packages for both vendors:
 
 - The vendor is detected from the installed display adapters (**Auto**). If both are present (e.g. a laptop with an AMD iGPU and an NVIDIA GPU), NVIDIA is used. You can override it in **SETTINGS → GPU**.
 - Not every release has an AMD build. For AMD, only releases that contain an AMD package are used, so version-by-version updates skip the others.
-- If the installed build belongs to the other vendor than the selected one, the launcher asks whether to install the selected vendor's FULL package or to keep the installed build.
+- **First start:** the detected GPU vendor is used right away (no question asked). You can change it later in **SETTINGS → GPU**.
+- **Switching builds:** if you pick the other vendor in **SETTINGS → GPU**, the launcher installs that vendor's FULL package right away, even if its newest build is older than the version you have now. In **Auto** mode, if the installed build belongs to the other vendor than the detected one, it asks first.
 
 ### How launching works
 
@@ -90,7 +91,7 @@ For developers: all texts live in `i18n.go` (`table`). **Every new text must be 
 - `repo`: GitHub repo with the game releases (default: `larpcity/larp`; if it cannot be read, the old name `gamingwithhomie/larp` is tried as a fallback).
 - `fullAsset` / `updateAsset`: regular expressions for the asset names. By default `*FULL.zip` and `*UPDATE.zip` style names are detected automatically; AMD and Linux packages are ignored.
 - `fullAssetAmd` / `updateAssetAmd`: the same for the AMD variant.
-- `launcherRepo`: GitHub repo with launcher releases, used by the LAUNCHER tab (default: `ndonat713/larp-launcher`). The release needs an `.exe` or `.zip` asset with `launcher` in its name, and a tag like `v1.1.1`.
+- `launcherRepo`: GitHub repo with launcher releases, used by the LAUNCHER tab (default: `ndonat713/larp-launcher`). The release needs an `.exe` or `.zip` asset with `launcher` in its name, and a tag like `v1.1.2`.
 
 Only stable releases with tags like `v1.1.11` are considered (pre-releases and date-style tags are skipped).
 
@@ -100,7 +101,7 @@ Requires [Go](https://go.dev/dl/) 1.24 or newer.
 
 ```powershell
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.0" -o LarpLauncher.exe .
+go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.1" -o LarpLauncher.exe .
 go test ./...
 ```
 
@@ -146,7 +147,8 @@ A release-ek mindkét gyártóhoz tartalmazhatnak csomagot:
 
 - A gyártót a telepített videókártyákból ismeri fel (**Auto**). Ha mindkettő jelen van (pl. AMD integrált és NVIDIA kártya a laptopban), az NVIDIA-t használja. A **SETTINGS → GPU** résznél kézzel is felülbírálható.
 - Nem minden release-nek van AMD változata. AMD-nél csak az AMD csomagot tartalmazó release-eket használja, ezért a verziónkénti frissítés a többit kihagyja.
-- Ha a telepített build a másik gyártóhoz tartozik, mint a kiválasztott, megkérdezi, hogy telepítse-e a kiválasztott gyártó FULL csomagját, vagy tartsa meg a telepített buildet.
+- **Első indítás:** egyből az észlelt videókártya-gyártót használja (nem kérdez rá). Később a **SETTINGS → GPU** résznél módosítható.
+- **Váltás a buildek között:** ha a **SETTINGS → GPU** résznél a másik gyártót választod, azonnal telepíti annak a gyártónak a FULL csomagját, akkor is, ha annak legújabb buildje régebbi, mint a jelenlegi verzió. **Auto** módban, ha a telepített build a másik gyártóhoz tartozik, mint az észlelt, előbb megkérdezi.
 
 ### Hogyan indul a játék
 
@@ -191,7 +193,7 @@ Fejlesztőknek: minden szöveg az `i18n.go`-ban van (`table`). **Minden új szö
 - `repo`: a játék release-eit tartalmazó GitHub repó (alapértelmezés: `larpcity/larp`; ha nem olvasható, tartalékként a régi `gamingwithhomie/larp` nevet próbálja).
 - `fullAsset` / `updateAsset`: reguláris kifejezések az asset-nevekhez. Alapból a `*FULL.zip` és `*UPDATE.zip` típusú neveket magától felismeri, az AMD és Linux csomagokat kihagyja.
 - `fullAssetAmd` / `updateAssetAmd`: ugyanez az AMD változathoz.
-- `launcherRepo`: a launcher kiadásait tartalmazó GitHub repó, a LAUNCHER fül használja (alapértelmezés: `ndonat713/larp-launcher`). A release-ben kell egy `.exe` vagy `.zip` asset, amelynek a nevében szerepel a `launcher`, a tag pedig például `v1.1.1`.
+- `launcherRepo`: a launcher kiadásait tartalmazó GitHub repó, a LAUNCHER fül használja (alapértelmezés: `ndonat713/larp-launcher`). A release-ben kell egy `.exe` vagy `.zip` asset, amelynek a nevében szerepel a `launcher`, a tag pedig például `v1.1.2`.
 
 Csak a `v1.1.11` formátumú tagekkel ellátott stabil release-eket veszi figyelembe (az előzetes és a dátum jellegű tageket kihagyja).
 
@@ -201,7 +203,7 @@ Csak a `v1.1.11` formátumú tagekkel ellátott stabil release-eket veszi figyel
 
 ```powershell
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.0" -o LarpLauncher.exe .
+go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.1" -o LarpLauncher.exe .
 go test ./...
 ```
 

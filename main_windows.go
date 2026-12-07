@@ -277,6 +277,7 @@ type app struct {
 	browseCh       chan string
 	askCh          chan bool
 	askText        string // guarded by mu
+	askDefNo       bool   // guarded by mu: make "No" the default button
 
 	mu   sync.Mutex
 	st   state
@@ -865,9 +866,15 @@ func (a *app) click(i int) {
 		if !idle {
 			return
 		}
+		before := effectiveVariant(a.detectedGPU)
 		setGPUPref([]string{"auto", "nvidia", "amd"}[i-17])
 		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
 		a.refresh()
+		if effectiveVariant(a.detectedGPU) != before {
+			// Switching between NVIDIA and AMD: install / update that build right away.
+			a.tab = 0
+			a.startPipeline()
+		}
 	case 13, 14, 15, 16:
 		setLang(langs[i-13].Code)
 		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
@@ -968,9 +975,13 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case wmAppAsk:
 		a.mu.Lock()
-		txt := a.askText
+		txt, defNo := a.askText, a.askDefNo
 		a.mu.Unlock()
-		r, _, _ := pMessageBox.Call(hwnd, uintptr(unsafe.Pointer(u16(txt))), uintptr(unsafe.Pointer(u16("LARP Launcher"))), 0x4|0x20|0x10000) // YESNO | ICONQUESTION | SETFOREGROUND
+		flags := uintptr(0x4 | 0x20 | 0x10000) // YESNO | ICONQUESTION | SETFOREGROUND
+		if defNo {
+			flags |= 0x100 // DEFBUTTON2
+		}
+		r, _, _ := pMessageBox.Call(hwnd, uintptr(unsafe.Pointer(u16(txt))), uintptr(unsafe.Pointer(u16("LARP Launcher"))), flags)
 		select {
 		case a.askCh <- r == 6: // IDYES
 		default:
@@ -1001,13 +1012,15 @@ func browseFolder(owner uintptr, title string) string {
 }
 
 // askYesNo is called from the worker goroutine: the box runs on the UI thread.
-func (a *app) askYesNo(text string) bool {
+func (a *app) askYesNo(text string) bool { return a.askYesNoDef(text, false) }
+
+func (a *app) askYesNoDef(text string, defaultNo bool) bool {
 	select {
 	case <-a.askCh:
 	default:
 	}
 	a.mu.Lock()
-	a.askText = text
+	a.askText, a.askDefNo = text, defaultNo
 	a.mu.Unlock()
 	pPostMessage.Call(a.hwnd, wmAppAsk, 0, 0)
 	select {
@@ -1264,8 +1277,16 @@ func (a *app) pipeline() {
 	cancel()
 	cfgV := a.cfg
 	cfgV.Variant = effectiveVariant(a.detectedGPU)
-	if err == nil && local.HasVer && local.Variant != "" && local.Variant != cfgV.Variant {
-		// The installed build is for the other GPU vendor: ask before switching.
+	decision := "none"
+	if err == nil && local.HasVer {
+		decision = variantDecision(local.Variant, cfgV.Variant, getGPUPref())
+	}
+	switch {
+	case decision == "switch":
+		// The user chose the other vendor explicitly: install that build, even if it is an older version.
+		local = Local{}
+	case decision == "ask":
+		// Auto mode and the installed build is for the other vendor: ask before switching.
 		a.setStatus(tr("st_decision"), tr("st_variant_sub"), -1)
 		inst, sel := strings.ToUpper(local.Variant), strings.ToUpper(cfgV.Variant)
 		if a.askYesNo(tr("dlg_variant", inst, sel, sel, inst)) {

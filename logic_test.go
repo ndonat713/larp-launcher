@@ -550,12 +550,40 @@ func TestGPUDetection(t *testing.T) {
 	}
 }
 
+func TestVariantDecision(t *testing.T) {
+	cases := []struct{ local, want, pref, out string }{
+		{"", "amd", "auto", "none"},
+		{"amd", "amd", "auto", "none"},
+		{"nvidia", "amd", "auto", "ask"},
+		{"nvidia", "amd", "amd", "switch"}, // explicit choice: switch, even to an older build
+		{"amd", "nvidia", "nvidia", "switch"},
+	}
+	for _, c := range cases {
+		if got := variantDecision(c.local, c.want, c.pref); got != c.out {
+			t.Errorf("%+v: got %s", c, got)
+		}
+	}
+}
+
+func TestSwitchToOlderAmdBuild(t *testing.T) {
+	// installed: NVIDIA v1.2.3 (newest). AMD only exists up to v1.2.1. A switch must install the
+	// AMD v1.2.1 FULL package although it is older than the installed version.
+	rels := []Release{
+		{Tag: "v1.2.1", Assets: []Asset{{Name: "larp-v1.2.1-windows-amd-FULL.zip"}, {Name: "larp-v1.2.1-windows-amd-UPDATE.zip"}}},
+		{Tag: "v1.2.3", Assets: []Asset{{Name: "larp-v1.2.3-windows-FULL.zip"}, {Name: "larp-v1.2.3-windows-UPDATE.zip"}}},
+	}
+	ps, err := makePlans(Local{}, rels, Config{Variant: "amd"}) // pipeline passes Local{} on "switch"
+	if err != nil || len(ps) != 1 || ps[0].Kind != "full" || ps[0].Version.String() != "v1.2.1" || ps[0].Variant != "amd" {
+		t.Fatalf("%+v %v", ps, err)
+	}
+}
+
 func TestConfigDefaults(t *testing.T) {
 	c := loadConfig(t.TempDir())
 	if c.Repo != "larpcity/larp" || c.LauncherRepo != "ndonat713/larp-launcher" {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if launcherVersion != "1.1.0" {
+	if launcherVersion != "1.1.1" {
 		t.Fatalf("launcher version %s", launcherVersion)
 	}
 }
