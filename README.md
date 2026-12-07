@@ -21,6 +21,7 @@ A small Windows launcher for [LARP](https://github.com/larpcity/larp) with a Roc
 - **First start:** downloads the Windows **FULL** package from the GitHub releases and extracts the `Larp` folder next to the launcher exe.
 - **NVIDIA / AMD:** the launcher detects your GPU vendor and installs / updates the matching package (see *GPU variants* below).
 - **Updates:** on every start it compares the version in `Larp/BUILD.txt` with the newest stable release. If there is a newer one, it downloads only the **UPDATE** package and overwrites the `Larp` folder. Updates are applied **version by version** (e.g. 1.1.9 → 1.1.10 → 1.1.11 → latest), not straight to the newest one. If a version has no UPDATE package (only FULL), the launcher asks whether to use the FULL package or stop updating at that version.
+- **Launcher self-update:** on every start the launcher first checks its own repository and, if a newer launcher exists, installs it and restarts **before** the game is updated.
 - **Game folder:** if `Larp/game-dir.txt` is missing (or empty / points to a folder that no longer exists), it creates the file and asks you to browse for the game folder. This file is never overwritten by updates.
 - **Play:** launches the game with the selected options (see below).
 - Downloads are checked (size and SHA-256 when GitHub provides it) and archives are extracted safely.
@@ -33,6 +34,7 @@ A small Windows launcher for [LARP](https://github.com/larpcity/larp) with a Roc
 | **HOME** | Status, download progress, **PLAY** button |
 | **SETTINGS** | **Series X / Series S**, **GPU** (Auto / NVIDIA / AMD), **Skip intro**, **Debug**, **Game folder**, **Check for updates** |
 | **LAUNCHER** | Launcher version, launcher self-update from GitHub, **language** (English / Magyar / Deutsch / Polski) |
+| **ADD-ONS** | Optional **NVIDIA Streamline** and **MFG Unlocker** (see *Add-ons* below) |
 
 ### GPU variants (NVIDIA / AMD)
 
@@ -46,7 +48,23 @@ Releases can contain packages for both vendors:
 - The vendor is detected from the installed display adapters (**Auto**). If both are present (e.g. a laptop with an AMD iGPU and an NVIDIA GPU), NVIDIA is used. You can override it in **SETTINGS → GPU**.
 - Not every release has an AMD build. For AMD, only releases that contain an AMD package are used, so version-by-version updates skip the others.
 - **First start:** the detected GPU vendor is used right away (no question asked). You can change it later in **SETTINGS → GPU**.
-- **Switching builds:** if you pick the other vendor in **SETTINGS → GPU**, the launcher installs that vendor's FULL package right away, even if its newest build is older than the version you have now. In **Auto** mode, if the installed build belongs to the other vendor than the detected one, it asks first.
+- **Start-up:** if the installed build belongs to the other vendor than the detected (or chosen) one, the matching package is installed automatically, without a question.
+- **Switching by hand:** if you change the vendor in **SETTINGS → GPU**, the launcher always asks for confirmation (also when it was **Auto** before) and then installs that vendor's FULL package, even if its newest build is older than the version you have now. Answer *No* and the previous setting is restored.
+
+### Add-ons (optional)
+
+Tick them on the **ADD-ONS** tab. They are checked for updates on **every start** (and by **Check for updates**).
+
+| Add-on | Source | Installed to |
+| --- | --- | --- |
+| **NVIDIA Streamline** | [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline/releases) (`streamline-sdk-vX.Y.Z.zip`) | `Larp/bin/streamline` |
+| **MFG Unlocker** | [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker/releases) (`MFGUnlocker-vX.Y.Z.zip`) | `Larp/bin/mfg` |
+
+- Folders are created if missing. The installed version is stored in `version.txt` inside each folder.
+- **Streamline:** the archive is searched in every sub folder and only `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll` and `sl.pcl.dll` are copied (flat, no sub folders). If a DLL exists several times, the production x64 one is preferred over `development` / x86 copies. Nothing else from the archive is kept.
+- **MFG Unlocker:** `MFGUnlocker.dll` is copied from the archive.
+- MFG Unlocker **requires** Streamline: ticking MFG also ticks Streamline; ticking only Streamline does not install MFG. Unticking Streamline also unticks MFG.
+- Unticking an add-on deletes the files the launcher installed for it.
 
 ### How launching works
 
@@ -72,7 +90,8 @@ For developers: all texts live in `i18n.go` (`table`). **Every new text must be 
 | --- | --- |
 | `Larp/` | The installed game package |
 | `Larp/game-dir.txt` | Path of the game folder (UTF-8, no trailing newline) |
-| `launcher-settings.txt` | Edition, GPU, skip intro, debug, language |
+| `launcher-settings.txt` | Edition, GPU, skip intro, debug, language, add-ons |
+| `Larp/bin/streamline`, `Larp/bin/mfg` | Optional add-ons (with `version.txt`) |
 | `launcher.json` *(optional, you create it)* | Overrides, see below |
 
 ### Optional `launcher.json`
@@ -101,7 +120,7 @@ Requires [Go](https://go.dev/dl/) 1.24 or newer.
 
 ```powershell
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.1" -o LarpLauncher.exe .
+go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.2" -o LarpLauncher.exe .
 go test ./...
 ```
 
@@ -123,6 +142,7 @@ Egy kis Windows indító a [LARP](https://github.com/larpcity/larp)-hoz, Rocksta
 - **Első indítás:** letölti a GitHub releases-ből a Windows **FULL** csomagot, és az exe mellé kibontja a `Larp` mappát.
 - **NVIDIA / AMD:** felismeri a videókártya gyártóját, és a hozzá tartozó csomagot telepíti / frissíti (lásd lent: *Videókártya-változatok*).
 - **Frissítés:** minden indításkor összeveti a `Larp/BUILD.txt` verzióját a legfrissebb stabil release-szel. Ha van újabb, csak az **UPDATE** csomagot tölti le, és felülírja a `Larp` mappát. A frissítés **verziónként egyesével** történik (pl. 1.1.9 → 1.1.10 → 1.1.11 → legfrissebb), nem ugrik egyből a legújabbra. Ha egy verziónál nincs UPDATE csomag (csak FULL), megkérdezi, hogy használja-e a FULL-t, vagy álljon meg azon a verzión.
+- **Launcher önfrissítés:** minden indításkor először a saját repóját ellenőrzi, és ha van újabb launcher, telepíti és újraindul, **mielőtt** a játékot frissítené.
 - **Játékmappa:** ha nincs `Larp/game-dir.txt` (vagy üres, illetve már nem létező mappára mutat), létrehozza a fájlt, és megkéri, hogy tallózd be a játék mappáját. Ezt a fájlt a frissítés soha nem írja felül.
 - **Play:** a kiválasztott beállításokkal elindítja a játékot (lásd lent).
 - A letöltést ellenőrzi (méret, és SHA-256, ha a GitHub megadja), a kicsomagolás biztonságos.
@@ -135,6 +155,7 @@ Egy kis Windows indító a [LARP](https://github.com/larpcity/larp)-hoz, Rocksta
 | **HOME** | Állapot, letöltési haladás, **PLAY** gomb |
 | **SETTINGS** | **Series X / Series S**, **GPU** (Auto / NVIDIA / AMD), **Skip intro**, **Debug**, **Game folder**, **Check for updates** |
 | **LAUNCHER** | A launcher verziója, önfrissítés GitHubról, **nyelv** (English / Magyar / Deutsch / Polski) |
+| **ADD-ONS** | Opcionális **NVIDIA Streamline** és **MFG Unlocker** (lásd lent: *Kiegészítők*) |
 
 ### Videókártya-változatok (NVIDIA / AMD)
 
@@ -148,7 +169,23 @@ A release-ek mindkét gyártóhoz tartalmazhatnak csomagot:
 - A gyártót a telepített videókártyákból ismeri fel (**Auto**). Ha mindkettő jelen van (pl. AMD integrált és NVIDIA kártya a laptopban), az NVIDIA-t használja. A **SETTINGS → GPU** résznél kézzel is felülbírálható.
 - Nem minden release-nek van AMD változata. AMD-nél csak az AMD csomagot tartalmazó release-eket használja, ezért a verziónkénti frissítés a többit kihagyja.
 - **Első indítás:** egyből az észlelt videókártya-gyártót használja (nem kérdez rá). Később a **SETTINGS → GPU** résznél módosítható.
-- **Váltás a buildek között:** ha a **SETTINGS → GPU** résznél a másik gyártót választod, azonnal telepíti annak a gyártónak a FULL csomagját, akkor is, ha annak legújabb buildje régebbi, mint a jelenlegi verzió. **Auto** módban, ha a telepített build a másik gyártóhoz tartozik, mint az észlelt, előbb megkérdezi.
+- **Indításkor:** ha a telepített build a másik gyártóhoz tartozik, mint az észlelt (vagy választott), a megfelelő csomagot kérdés nélkül, automatikusan telepíti.
+- **Kézi váltás:** ha a **SETTINGS → GPU** résznél módosítod a gyártót, mindig megerősítést kér (akkor is, ha előtte **Auto** volt), és csak igen esetén telepíti az adott gyártó FULL csomagját, akkor is, ha annak legújabb buildje régebbi, mint a jelenlegi verzió. *Nem* válasz esetén visszaáll az előző beállítás.
+
+### Kiegészítők (opcionális)
+
+Az **ADD-ONS** fülön lehet kipipálni őket. A frissítésüket **minden indításkor** ellenőrzi (és a **Check for updates** gomb is).
+
+| Kiegészítő | Forrás | Telepítési hely |
+| --- | --- | --- |
+| **NVIDIA Streamline** | [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline/releases) (`streamline-sdk-vX.Y.Z.zip`) | `Larp/bin/streamline` |
+| **MFG Unlocker** | [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker/releases) (`MFGUnlocker-vX.Y.Z.zip`) | `Larp/bin/mfg` |
+
+- A mappákat létrehozza, ha nincsenek. A telepített verziót a mappán belüli `version.txt` tárolja.
+- **Streamline:** az archívumot minden almappában átvizsgálja, és csak a `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` fájlokat másolja (laposan, almappák nélkül). Ha egy DLL többször szerepel, az éles x64 változatot részesíti előnyben a `development` / x86 másolatokkal szemben. Az archívum többi része nem marad meg.
+- **MFG Unlocker:** a `MFGUnlocker.dll` kerül ki az archívumból.
+- Az MFG Unlockerhez **kötelező** a Streamline: az MFG kipipálásakor a Streamline is kipipálódik; csak Streamline telepítésekor az MFG nem kerül fel. A Streamline kipipálásának megszüntetése az MFG-t is kikapcsolja.
+- Egy kiegészítő kipipálásának megszüntetése törli a launcher által telepített fájlokat.
 
 ### Hogyan indul a játék
 
@@ -174,7 +211,8 @@ Fejlesztőknek: minden szöveg az `i18n.go`-ban van (`table`). **Minden új szö
 | --- | --- |
 | `Larp/` | A telepített játékcsomag |
 | `Larp/game-dir.txt` | A játékmappa elérési útja (UTF-8, záró sortörés nélkül) |
-| `launcher-settings.txt` | Kiadás, videókártya, skip intro, debug, nyelv |
+| `launcher-settings.txt` | Kiadás, videókártya, skip intro, debug, nyelv, kiegészítők |
+| `Larp/bin/streamline`, `Larp/bin/mfg` | Opcionális kiegészítők (`version.txt`-vel) |
 | `launcher.json` *(opcionális, te hozod létre)* | Felülbírálások, lásd lent |
 
 ### Opcionális `launcher.json`
@@ -203,7 +241,7 @@ Csak a `v1.1.11` formátumú tagekkel ellátott stabil release-eket veszi figyel
 
 ```powershell
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.1" -o LarpLauncher.exe .
+go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.2" -o LarpLauncher.exe .
 go test ./...
 ```
 

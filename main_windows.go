@@ -246,11 +246,13 @@ type state struct {
 	skipIntro, debug            bool
 	lStatus, lAvail             string // launcher tab
 	lBusy                       bool
+	compVer                     [2]string // installed add-on versions (Streamline, MFG Unlocker)
+	compMsg                     string    // add-ons tab message
 }
 
 type layout struct {
 	W, H, heroH int32
-	btn         [20]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl), 17-19 GPU auto/nvidia/amd
+	btn         [23]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl), 17-19 GPU auto/nvidia/amd, 20 tab Add-ons, 21 Streamline checkbox, 22 MFG Unlocker checkbox
 }
 
 type fonts struct{ title, tag, h1, body, small, btn, btnS, tbar, tbarB uintptr }
@@ -272,7 +274,11 @@ type app struct {
 
 	hover, pressed int
 	detectedGPU    string // "nvidia" | "amd" | ""
-	tab            int    // 0 = home, 1 = settings, 2 = launcher (UI thread only)
+	tab            int    // 0 = home, 1 = settings, 2 = launcher, 3 = add-ons (UI thread only)
+	restarted      bool   // started by a launcher self-update (--restarted)
+	launcherDone   bool   // start-up launcher check already ran (guarded by mu)
+	gpuAsk         bool   // GPU changed by hand: confirm before installing (guarded by mu)
+	gpuPrev        string // GPU setting before that change (guarded by mu)
 	tracking       bool
 	browseCh       chan string
 	askCh          chan bool
@@ -295,6 +301,8 @@ func tabOf(i int) int {
 		return 1
 	case 11:
 		return 2
+	case 20:
+		return 3
 	}
 	return 0
 }
@@ -582,6 +590,23 @@ func (a *app) drawPanel(hdc uintptr, st state) {
 	lw := x0 + barW + a.sc(40)
 	enabled := !st.busy && !st.running
 
+	if a.tab == 3 {
+		names := []string{componentList[0].Name, componentList[1].Name}
+		a.text(hdc, tr("lbl_addons"), a.f.tbarB, colDim, rc{x0, hy + a.sc(18), x0 + a.sc(400), hy + a.sc(36)}, dtLeft|dtSingle|dtNoClip, a.sc(2))
+		for k := 0; k < 2; k++ {
+			a.checkbox(hdc, 21+k, names[k], getCompWanted(k), enabled)
+			ver := tr("comp_not_inst")
+			if st.compVer[k] != "" {
+				ver = tr("comp_installed", st.compVer[k])
+			}
+			r := a.lay.btn[21+k]
+			a.text(hdc, ver, a.f.small, colDim, rc{r.r + a.sc(20), r.t, W - x0, r.b}, dtLeft|dtVCenter|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		}
+		a.text(hdc, tr("comp_note"), a.f.small, colDim, rc{x0, hy + a.sc(138), W - x0, hy + a.sc(156)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		a.text(hdc, tr("comp_note2"), a.f.small, colDim, rc{x0, hy + a.sc(158), W - x0, hy + a.sc(176)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		a.text(hdc, st.compMsg, a.f.small, colSub, rc{x0, hy + a.sc(176), W - x0, hy + a.sc(196)}, dtLeft|dtSingle|dtNoPrefix|dtEndEllips, 0)
+		return
+	}
 	if a.tab == 2 {
 		right := a.sc(520)
 		a.text(hdc, "LARP Launcher", a.f.h1, colText, rc{x0, hy + a.sc(22), right, hy + a.sc(60)}, dtLeft|dtSingle|dtNoPrefix, 0)
@@ -710,7 +735,7 @@ func max32(a, b int32) int32 {
 
 func (a *app) drawTitlebar(hdc uintptr) {
 	a.text(hdc, "LARP LAUNCHER", a.f.tbarB, rgb(240, 228, 255), rc{a.sc(20), a.sc(10), a.sc(400), a.sc(32)}, dtLeft|dtSingle|dtNoClip, a.sc(3))
-	for _, i := range []int{7, 8, 11} {
+	for _, i := range []int{7, 8, 11, 20} {
 		r := a.lay.btn[i]
 		lbl := tr("tab_home")
 		switch i {
@@ -718,6 +743,8 @@ func (a *app) drawTitlebar(hdc uintptr) {
 			lbl = tr("tab_settings")
 		case 11:
 			lbl = tr("tab_launcher")
+		case 20:
+			lbl = tr("tab_addons")
 		}
 		col := colSub
 		if a.tab == tabOf(i) {
@@ -779,6 +806,8 @@ func (a *app) visible(i int) bool {
 		return a.tab == 1
 	case 12, 13, 14, 15, 16:
 		return a.tab == 2
+	case 21, 22:
+		return a.tab == 3
 	}
 	return true
 }
@@ -849,7 +878,7 @@ func (a *app) click(i int) {
 		}
 		saveSettings(a.exeDir, st.series, st.skipIntro, !st.debug)
 		a.update(func(s *state) { s.debug = !s.debug })
-	case 7, 8, 11:
+	case 7, 8, 11, 20:
 		a.tab = tabOf(i)
 		a.hover = -1
 		a.refresh()
@@ -866,15 +895,25 @@ func (a *app) click(i int) {
 		if !idle {
 			return
 		}
+		prev := getGPUPref()
 		before := effectiveVariant(a.detectedGPU)
 		setGPUPref([]string{"auto", "nvidia", "amd"}[i-17])
 		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
 		a.refresh()
 		if effectiveVariant(a.detectedGPU) != before {
-			// Switching between NVIDIA and AMD: install / update that build right away.
+			// Switching between NVIDIA and AMD by hand: the pipeline asks for confirmation
+			// before it installs that FULL package (and puts the old setting back on "No").
+			a.mu.Lock()
+			a.gpuAsk, a.gpuPrev = true, prev
+			a.mu.Unlock()
 			a.tab = 0
 			a.startPipeline()
 		}
+	case 21, 22:
+		if !idle {
+			return
+		}
+		a.toggleComponent(i-21, st)
 	case 13, 14, 15, 16:
 		setLang(langs[i-13].Code)
 		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
@@ -1057,7 +1096,17 @@ func (a *app) refreshLocalInfo() {
 	case l.HasVer:
 		line = "LARP " + l.Ver.String()
 	}
-	a.update(func(s *state) { s.buildLine, s.shaderLine = line, l.Info.Shader })
+	var cv [2]string
+	for k, c := range componentList {
+		dir := componentPath(a.larpDir, c)
+		if componentFilesPresent(dir, c) {
+			cv[k] = readComponentVersion(dir)
+			if cv[k] == "" {
+				cv[k] = "?"
+			}
+		}
+	}
+	a.update(func(s *state) { s.buildLine, s.shaderLine, s.compVer = line, l.Info.Shader, cv })
 }
 
 // detectGPU reads the display adapters from the registry (no external tools).
@@ -1158,6 +1207,10 @@ func loadSettings(exeDir string) (series string, skipIntro, debug bool, lang, gp
 			lang = strings.ToLower(v)
 		case "gpu":
 			gpu = strings.ToLower(v)
+		case "streamline":
+			setCompWanted(0, v == "1" || strings.EqualFold(v, "true"))
+		case "mfg":
+			setCompWanted(1, v == "1" || strings.EqualFold(v, "true"))
 		}
 	}
 	return
@@ -1171,7 +1224,7 @@ func saveSettings(exeDir, series string, skipIntro, debug bool) {
 		return "0"
 	}
 	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"),
-		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\ngpu="+getGPUPref()+"\r\n"), 0o644)
+		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\ngpu="+getGPUPref()+"\r\nstreamline="+b2s(getCompWanted(0))+"\r\nmfg="+b2s(getCompWanted(1))+"\r\n"), 0o644)
 }
 
 func (a *app) checkLauncher() {
@@ -1243,7 +1296,17 @@ func (a *app) applyLauncherUpdate() {
 	}()
 }
 
-func (a *app) startPipeline() {
+type runMode int
+
+const (
+	modeNormal     runMode = iota
+	modeStartup            // first run after start: update the launcher itself first
+	modeComponents         // only install / update the add-ons
+)
+
+func (a *app) startPipeline() { a.startPipelineMode(modeNormal) }
+
+func (a *app) startPipelineMode(m runMode) {
 	a.mu.Lock()
 	if a.st.busy || a.st.running {
 		a.mu.Unlock()
@@ -1251,7 +1314,7 @@ func (a *app) startPipeline() {
 	}
 	a.st.busy, a.st.isErr, a.st.progress = true, false, -1
 	a.mu.Unlock()
-	go a.pipeline()
+	go a.pipeline(m)
 }
 
 func (a *app) fail(err error) {
@@ -1261,14 +1324,37 @@ func (a *app) fail(err error) {
 	})
 }
 
-func (a *app) pipeline() {
+func (a *app) pipeline(mode runMode) {
 	defer func() {
 		if r := recover(); r != nil {
 			a.fail(kerr("err_internal", fmt.Sprint(r)))
 		}
 	}()
 	cleanupTemp(a.root)
+	a.mu.Lock()
+	manualGPU, prevGPU := a.gpuAsk, a.gpuPrev
+	a.gpuAsk = false
+	a.mu.Unlock()
+	if mode == modeStartup {
+		// The launcher updates itself first; on success it restarts and this run ends here.
+		if a.autoUpdateLauncher() {
+			return
+		}
+	}
 	a.refreshLocalInfo()
+	if mode == modeComponents && isDir(a.larpDir) {
+		changed, fails := a.syncComponents()
+		a.refreshLocalInfo()
+		note := strings.Join(fails, " · ")
+		if note == "" && len(changed) > 0 {
+			note = tr("note_comp_done", strings.Join(changed, ", "))
+		}
+		a.update(func(s *state) {
+			s.busy, s.isErr, s.progress = false, false, -1
+			s.title, s.sub, s.compMsg = tr("st_ready"), note, note
+		})
+		return
+	}
 	local := readLocal(a.larpDir)
 
 	a.setStatus(tr("st_checking"), tr("st_contacting"), -1)
@@ -1281,21 +1367,23 @@ func (a *app) pipeline() {
 	if err == nil && local.HasVer {
 		decision = variantDecision(local.Variant, cfgV.Variant, getGPUPref())
 	}
-	switch {
-	case decision == "switch":
-		// The user chose the other vendor explicitly: install that build, even if it is an older version.
-		local = Local{}
-	case decision == "ask":
-		// Auto mode and the installed build is for the other vendor: ask before switching.
-		a.setStatus(tr("st_decision"), tr("st_variant_sub"), -1)
-		inst, sel := strings.ToUpper(local.Variant), strings.ToUpper(cfgV.Variant)
-		if a.askYesNo(tr("dlg_variant", inst, sel, sel, inst)) {
-			local = Local{} // fresh FULL install of the selected variant
+	if decision != "none" {
+		if manualGPU {
+			// The vendor was changed by hand: always confirm before the FULL package is installed.
+			a.setStatus(tr("st_decision"), tr("st_variant_sub"), -1)
+			inst, sel := strings.ToUpper(local.Variant), strings.ToUpper(cfgV.Variant)
+			if a.askYesNoDef(tr("dlg_gpu_manual", sel, sel, inst), true) {
+				local = Local{} // fresh FULL install of the selected variant
+			} else {
+				setGPUPref(prevGPU) // cancelled: put the previous setting back
+				cfgV.Variant = local.Variant
+				snap := a.snapshot()
+				saveSettings(a.exeDir, snap.series, snap.skipIntro, snap.debug)
+			}
 		} else {
-			cfgV.Variant = local.Variant
-			setGPUPref(local.Variant) // remember the choice so we do not ask again
-			snap := a.snapshot()
-			saveSettings(a.exeDir, snap.series, snap.skipIntro, snap.debug)
+			// Start-up / update check: the detected (or chosen) GPU's package is installed without asking,
+			// even when it is older than the installed build of the other vendor.
+			local = Local{}
 		}
 	}
 	var plans []Plan
@@ -1361,6 +1449,18 @@ func (a *app) pipeline() {
 		note = tr("st_uptodate")
 	}
 
+	if changed, fails := a.syncComponents(); len(changed)+len(fails) > 0 {
+		extra := strings.Join(fails, " · ")
+		if extra == "" {
+			extra = tr("note_comp_done", strings.Join(changed, ", "))
+		}
+		if note == "" || note == tr("st_uptodate") {
+			note = extra
+		} else {
+			note += " · " + extra
+		}
+	}
+
 	_ = ensureGameDirFile(a.larpDir)
 	dir := readGameDir(a.larpDir)
 	if dir == "" || !isDir(dir) {
@@ -1383,6 +1483,149 @@ func (a *app) pipeline() {
 		s.busy, s.isErr, s.progress = false, false, -1
 		s.title, s.sub = title, note
 	})
+}
+
+// autoUpdateLauncher checks the launcher repo at start-up and, when a newer launcher exists,
+// installs it and restarts. Returns true when the process is being replaced (the caller stops).
+// Failures are silent: the game update simply goes on with the current launcher.
+func (a *app) autoUpdateLauncher() bool {
+	repo := a.cfg.LauncherRepo
+	if repo == "" || a.restarted {
+		return false
+	}
+	a.setStatus(tr("st_checking"), tr("st_launcher_check"), -1)
+	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+	rels, err := fetchReleases(ctx, a.client, repo)
+	cancel()
+	if err != nil {
+		return false
+	}
+	r, v, as := latestLauncher(rels)
+	cur, ok := parseVersion(launcherVersion)
+	if r == nil || as == nil || !ok || !cur.Less(v) {
+		return false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	a.setStatus(tr("st_launcher_updating", v.String()), tr("inst_starting"), -1)
+	var last time.Time
+	err = installLauncherUpdate(a.ctx, a.client, exe, as, func(d, t int64) {
+		if time.Since(last) < 100*time.Millisecond && d != t {
+			return
+		}
+		last = time.Now()
+		sub, frac := tr("dl_simple_nototal", fmtBytes(d)), -1.0
+		if t > 0 {
+			frac = float64(d) / float64(t)
+			sub = tr("dl_simple", fmtBytes(d), fmtBytes(t), int(frac*100))
+		}
+		a.update(func(s *state) { s.sub, s.progress = sub, frac })
+	})
+	if err != nil {
+		return false
+	}
+	a.setStatus(tr("st_launcher_restart"), "", -1)
+	cmd := exec.Command(exe, "--restarted")
+	cmd.Dir = a.exeDir
+	if cmd.Start() != nil {
+		return false // updated on disk; keep running this instance
+	}
+	pPostMessage.Call(a.hwnd, 0x0010, 0, 0) // WM_CLOSE
+	return true
+}
+
+// syncComponents installs / updates every add-on the user turned on. It returns the names
+// that changed and the (translated) failures; it never aborts the game update.
+func (a *app) syncComponents() (changed, fails []string) {
+	for k, c := range componentList {
+		if !getCompWanted(k) {
+			continue
+		}
+		fail := func(err error) { fails = append(fails, tr("note_comp_failed", c.Name, errText(err))) }
+		dir := componentPath(a.larpDir, c)
+		if k == 1 && !componentFilesPresent(componentPath(a.larpDir, componentList[0]), componentList[0]) {
+			fail(kerr("err_comp_needs_sl")) // MFG Unlocker cannot work without Streamline
+			continue
+		}
+		a.setStatus(tr("comp_checking", c.Name), tr("st_contacting"), -1)
+		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+		rels, err := fetchReleases(ctx, a.client, c.Repo)
+		cancel()
+		if err != nil {
+			fail(err)
+			continue
+		}
+		rel, ver, as := latestComponent(rels, c)
+		if rel == nil {
+			fail(kerr("err_comp_no_release"))
+			continue
+		}
+		if !componentNeedsUpdate(readComponentVersion(dir), ver) && componentFilesPresent(dir, c) {
+			continue
+		}
+		a.setStatus(tr("comp_installing", c.Name, rel.Tag), tr("inst_starting"), -1)
+		var last time.Time
+		err = installComponent(a.ctx, a.client, a.root, a.larpDir, c, rel, as, func(d, t int64) {
+			if time.Since(last) < 100*time.Millisecond && d != t {
+				return
+			}
+			last = time.Now()
+			sub, frac := tr("dl_simple_nototal", fmtBytes(d)), -1.0
+			if t > 0 {
+				frac = float64(d) / float64(t)
+				sub = tr("dl_simple", fmtBytes(d), fmtBytes(t), int(frac*100))
+			}
+			if d == t && t > 0 {
+				sub = tr("comp_extracting")
+			}
+			a.update(func(s *state) { s.sub, s.progress = sub, frac })
+		})
+		if err != nil {
+			fail(err)
+			continue
+		}
+		changed = append(changed, c.Name+" "+rel.Tag)
+	}
+	return
+}
+
+// toggleComponent flips an add-on checkbox (UI thread). Streamline is required by MFG Unlocker:
+// turning MFG on turns Streamline on, turning Streamline off turns MFG off. Turning one off
+// deletes its files; turning one on starts the install in the background.
+func (a *app) toggleComponent(k int, st state) {
+	before := [2]bool{getCompWanted(0), getCompWanted(1)}
+	want := !before[k]
+	setCompWanted(k, want)
+	if k == 1 && want {
+		setCompWanted(0, true)
+	}
+	if k == 0 && !want {
+		setCompWanted(1, false)
+	}
+	saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
+	msg := ""
+	turnedOn := false
+	for i, c := range componentList {
+		now := getCompWanted(i)
+		switch {
+		case now && !before[i]:
+			turnedOn = true
+		case !now && before[i]:
+			if err := removeComponent(a.larpDir, c); err != nil {
+				msg = tr("note_comp_remove", c.Name, err.Error())
+			}
+		}
+	}
+	a.refreshLocalInfo()
+	a.update(func(s *state) { s.compMsg = msg })
+	if turnedOn {
+		a.tab = 0
+		a.startPipelineMode(modeComponents)
+	} else {
+		a.refresh()
+	}
 }
 
 func (a *app) install(p Plan, idx, n int) error {
@@ -1575,7 +1818,7 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &app{
-		exeDir: exeDir, root: root, larpDir: filepath.Join(root, larpDirName), cfg: loadConfig(exeDir),
+		restarted: restarted, exeDir: exeDir, root: root, larpDir: filepath.Join(root, larpDirName), cfg: loadConfig(exeDir),
 		ctx: ctx, cancel: cancel, hover: -1, pressed: -1, browseCh: make(chan string, 1), askCh: make(chan bool, 1),
 		client: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -1641,6 +1884,9 @@ func main() {
 	a.lay.btn[14] = rc{lx2, row1, lx2 + lw2, row1 + a.sc(38)}
 	a.lay.btn[15] = rc{lx1, row1 + a.sc(46), lx1 + lw2, row1 + a.sc(84)}
 	a.lay.btn[16] = rc{lx2, row1 + a.sc(46), lx2 + lw2, row1 + a.sc(84)}
+	a.lay.btn[20] = rc{a.sc(645), 0, a.sc(785), a.sc(36)}
+	a.lay.btn[21] = rc{ax, hero + a.sc(46), ax + a.sc(280), hero + a.sc(46) + a.sc(38)}
+	a.lay.btn[22] = rc{ax, hero + a.sc(46) + a.sc(54), ax + a.sc(280), hero + a.sc(46) + a.sc(54) + a.sc(38)}
 	a.lay.btn[7] = rc{a.sc(215), 0, a.sc(325), a.sc(36)}
 	a.lay.btn[8] = rc{a.sc(325), 0, a.sc(495), a.sc(36)}
 	cw, ch := a.sc(46), a.sc(36)
@@ -1679,7 +1925,7 @@ func main() {
 	pShowWindow.Call(hwnd, swShow)
 	pUpdateWindow.Call(hwnd)
 
-	a.startPipeline()
+	a.startPipelineMode(modeStartup)
 
 	var m msgT
 	for {

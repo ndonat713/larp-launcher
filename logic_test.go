@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -583,7 +584,106 @@ func TestConfigDefaults(t *testing.T) {
 	if c.Repo != "larpcity/larp" || c.LauncherRepo != "ndonat713/larp-launcher" {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if launcherVersion != "1.1.1" {
+	if launcherVersion != "1.1.2" {
 		t.Fatalf("launcher version %s", launcherVersion)
+	}
+}
+
+func TestComponents(t *testing.T) {
+	sl, mfg := componentList[0], componentList[1]
+	rels := []Release{
+		{Tag: "v2.14.15", Assets: []Asset{{Name: "streamline-sdk-v2.14.15.zip"}}},
+		{Tag: "v2.14.16", Assets: []Asset{{Name: "streamline-sdk-v2.14.16.zip"}, {Name: "other.txt"}}},
+		{Tag: "v2.15.0", Prerelease: true, Assets: []Asset{{Name: "streamline-sdk-v2.15.0.zip"}}},
+		{Tag: "v9.0.0", Assets: []Asset{{Name: "notes.txt"}}},
+	}
+	r, v, a := latestComponent(rels, sl)
+	if r == nil || v.String() != "v2.14.16" || a.Name != "streamline-sdk-v2.14.16.zip" {
+		t.Fatalf("latestComponent: %v %v %v", r, v, a)
+	}
+	if r, _, _ := latestComponent([]Release{{Tag: "v1.7.3", Assets: []Asset{{Name: "MFGUnlocker-v1.7.3.zip"}}}}, mfg); r == nil {
+		t.Fatal("mfg asset not found")
+	}
+	if !componentNeedsUpdate("", v) || !componentNeedsUpdate("v2.14.15", v) || componentNeedsUpdate("v2.14.16", v) || componentNeedsUpdate("v3.0.0", v) {
+		t.Fatal("componentNeedsUpdate")
+	}
+
+	// DLLs sit in nested folders; production x64 must win over development / x86; the rest is ignored.
+	files := map[string]string{
+		"streamline-sdk-v2.14.16/bin/x64/sl.interposer.dll":             "I",
+		"streamline-sdk-v2.14.16/bin/x64/sl.common.dll":                 "C",
+		"streamline-sdk-v2.14.16/bin/x64/sl.dlss_g.dll":                 "G",
+		"streamline-sdk-v2.14.16/bin/x64/sl.reflex.dll":                 "R",
+		"streamline-sdk-v2.14.16/bin/x64/sl.pcl.dll":                    "P",
+		"streamline-sdk-v2.14.16/bin/x64/development/sl.interposer.dll": "DEV",
+		"streamline-sdk-v2.14.16/bin/x64/sl.dlss.dll":                   "X",
+		"streamline-sdk-v2.14.16/lib/x64/sl.interposer.lib":             "LIB",
+		"streamline-sdk-v2.14.16/README.md":                             "readme",
+	}
+	zp := makeZip(t, files)
+	zdata, _ := os.ReadFile(zp)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(zdata) }))
+	defer srv.Close()
+	root := t.TempDir()
+	larp := filepath.Join(root, "Larp")
+	rel := &Release{Tag: "v2.14.16"}
+	as := &Asset{Name: "streamline-sdk-v2.14.16.zip", URL: srv.URL}
+	if err := installComponent(context.Background(), srv.Client(), root, larp, sl, rel, as, nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(larp, "bin", "streamline")
+	if read(t, filepath.Join(dir, "sl.interposer.dll")) != "I" || read(t, filepath.Join(dir, "sl.pcl.dll")) != "P" {
+		t.Fatal("wrong DLL picked")
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 6 { // 5 DLLs + version.txt, no sub folders, no leftovers
+		t.Fatalf("unexpected content: %v", ents)
+	}
+	if readComponentVersion(dir) != "v2.14.16" || !componentFilesPresent(dir, sl) {
+		t.Fatal("version marker / presence")
+	}
+	if left, _ := filepath.Glob(filepath.Join(root, ".larp-comp-*")); len(left) != 0 {
+		t.Fatal("temp zip left behind")
+	}
+
+	// A missing DLL is an error and keeps the old version marker untouched.
+	zp2 := makeZip(t, map[string]string{"x/sl.interposer.dll": "I"})
+	z2, _ := os.ReadFile(zp2)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(z2) }))
+	defer srv2.Close()
+	err := installComponent(context.Background(), srv2.Client(), root, larp, sl, &Release{Tag: "v9.9.9"}, &Asset{Name: "streamline-sdk.zip", URL: srv2.URL}, nil)
+	if err == nil || !strings.Contains(err.Error(), "sl.common.dll") || readComponentVersion(dir) != "v2.14.16" {
+		t.Fatalf("missing files must fail cleanly: %v", err)
+	}
+
+	// MFG: single DLL into Larp/bin/mfg.
+	zp3 := makeZip(t, map[string]string{"MFGUnlocker-v1.7.3/MFGUnlocker.dll": "M", "LICENSE": "l"})
+	z3, _ := os.ReadFile(zp3)
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(z3) }))
+	defer srv3.Close()
+	if err := installComponent(context.Background(), srv3.Client(), root, larp, mfg, &Release{Tag: "v1.7.3"}, &Asset{Name: "MFGUnlocker-v1.7.3.zip", URL: srv3.URL}, nil); err != nil {
+		t.Fatal(err)
+	}
+	md := filepath.Join(larp, "bin", "mfg")
+	if read(t, filepath.Join(md, "MFGUnlocker.dll")) != "M" || readComponentVersion(md) != "v1.7.3" {
+		t.Fatal("mfg install")
+	}
+
+	// Removal deletes only our files and the empty folder.
+	os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("k"), 0o644)
+	if err := removeComponent(larp, sl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "keep.txt")); err != nil {
+		t.Fatal("foreign file must stay")
+	}
+	if componentFilesPresent(dir, sl) || readComponentVersion(dir) != "" {
+		t.Fatal("files not removed")
+	}
+	if err := removeComponent(larp, mfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(md); err == nil {
+		t.Fatal("empty folder should be removed")
 	}
 }

@@ -695,9 +695,11 @@ func installPlan(ctx context.Context, c *http.Client, exeDir string, p Plan, pha
 }
 
 func cleanupTemp(exeDir string) {
-	m, _ := filepath.Glob(filepath.Join(exeDir, ".larp-download-*.zip"))
-	for _, f := range m {
-		os.Remove(f)
+	for _, pat := range []string{".larp-download-*.zip", ".larp-comp-*.zip"} {
+		m, _ := filepath.Glob(filepath.Join(exeDir, pat))
+		for _, f := range m {
+			os.Remove(f)
+		}
 	}
 }
 
@@ -825,7 +827,7 @@ func findSeriesCmd(larpDir, series string) string {
 
 // ---------------------------------------------------------------- launcher self-update
 
-var launcherVersion = "1.1.1" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
+var launcherVersion = "1.1.2" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
 
 var launcherTagRe = regexp.MustCompile(`(\d{1,3}\.\d{1,4}\.\d{1,4})`)
 
@@ -938,8 +940,9 @@ func extractExeFromZip(zipPath, dest string) error {
 }
 
 // variantDecision says what to do when the installed build's GPU variant differs from
-// the wanted one: "none" (nothing to do), "ask" (pref is auto: ask the user) or
-// "switch" (the user chose the vendor explicitly: install that build, even if it is older).
+// the wanted one: "none" (nothing to do), "ask" (pref is auto) or "switch" (the user chose
+// the vendor explicitly: install that build, even if it is older). The caller only asks the
+// user when the change was made by hand; on start-up both mean "install the wanted build".
 func variantDecision(localVariant, want, pref string) string {
 	if localVariant == "" || localVariant == want {
 		return "none"
@@ -997,4 +1000,231 @@ func gpuFromAdapters(items []string) string {
 		return "amd"
 	}
 	return ""
+}
+
+// ---------------------------------------------------------------- optional add-ons
+// NVIDIA Streamline and MFG Unlocker: each is a DLL set copied to Larp/bin/<Dir>.
+// The installed version is stored in Larp/bin/<Dir>/version.txt (the DLLs carry none).
+
+type Component struct {
+	ID      string
+	Name    string
+	Repo    string
+	Dir     string   // folder below Larp/bin
+	Files   []string // DLLs to take from the archive (searched in every sub folder, copied flat)
+	AssetRe *regexp.Regexp
+}
+
+var componentList = []Component{
+	{ID: "streamline", Name: "NVIDIA Streamline", Repo: "NVIDIA-RTX/Streamline", Dir: "streamline",
+		Files:   []string{"sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"},
+		AssetRe: regexp.MustCompile(`(?i)^streamline-sdk.*\.zip$`)},
+	{ID: "mfg", Name: "MFG Unlocker", Repo: "dashdogy/MFG-Unlocker", Dir: "mfg",
+		Files:   []string{"MFGUnlocker.dll"},
+		AssetRe: regexp.MustCompile(`(?i)^mfgunlocker.*\.zip$`)},
+}
+
+const compVersionFile = "version.txt"
+
+var compWant [2]atomic.Bool // index = position in componentList
+
+func setCompWanted(i int, v bool) { compWant[i].Store(v) }
+func getCompWanted(i int) bool    { return compWant[i].Load() }
+
+func componentPath(larpDir string, c Component) string {
+	return filepath.Join(larpDir, "bin", c.Dir)
+}
+
+func readComponentVersion(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, compVersionFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(string(b), "\ufeff"))
+}
+
+func componentFilesPresent(dir string, c Component) bool {
+	for _, f := range c.Files {
+		if st, err := os.Stat(filepath.Join(dir, f)); err != nil || st.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// latestComponent picks the newest non-draft, non-prerelease release that has a matching zip.
+func latestComponent(rels []Release, c Component) (*Release, Version, *Asset) {
+	var best *Release
+	var bv Version
+	var ba *Asset
+	for i := range rels {
+		r := &rels[i]
+		if r.Draft || r.Prerelease {
+			continue
+		}
+		v, ok := parseVersion(launcherTagRe.FindString(r.Tag))
+		if !ok {
+			continue
+		}
+		var as *Asset
+		for j := range r.Assets {
+			if c.AssetRe.MatchString(r.Assets[j].Name) {
+				as = &r.Assets[j]
+				break
+			}
+		}
+		if as == nil {
+			for j := range r.Assets { // lenient fallback: any zip that names the component
+				n := strings.ToLower(r.Assets[j].Name)
+				if strings.HasSuffix(n, ".zip") && strings.Contains(n, c.ID) {
+					as = &r.Assets[j]
+					break
+				}
+			}
+		}
+		if as == nil {
+			continue
+		}
+		if best == nil || bv.Less(v) {
+			best, bv, ba = r, v, as
+		}
+	}
+	return best, bv, ba
+}
+
+func componentNeedsUpdate(installed string, latest Version) bool {
+	if installed == "" {
+		return true
+	}
+	iv, ok := parseVersion(launcherTagRe.FindString(installed))
+	if !ok {
+		return installed != latest.String()
+	}
+	return iv.Less(latest)
+}
+
+// zipScore ranks candidate paths of the same DLL: production x64 builds beat development/debug/x86 ones.
+func zipScore(name string) int {
+	p := "/" + strings.ToLower(strings.ReplaceAll(name, "\\", "/"))
+	s := 0
+	for _, w := range []string{"/development/", "/debug/", "/dev/"} {
+		if strings.Contains(p, w) {
+			s += 100
+		}
+	}
+	if strings.Contains(p, "x86") || strings.Contains(p, "win32") {
+		s += 200
+	}
+	if !strings.Contains(p, "x64") {
+		s += 10
+	}
+	return s*10000 + len(p)
+}
+
+// pickZipFiles finds each wanted file anywhere in the archive (the best-ranked one per name).
+func pickZipFiles(files []*zip.File, names []string) (map[string]*zip.File, []string) {
+	picked := map[string]*zip.File{}
+	for _, want := range names {
+		for _, f := range files {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
+			if !strings.EqualFold(base, want) {
+				continue
+			}
+			if cur, ok := picked[want]; !ok || zipScore(f.Name) < zipScore(cur.Name) {
+				picked[want] = f
+			}
+		}
+	}
+	var missing []string
+	for _, n := range names {
+		if _, ok := picked[n]; !ok {
+			missing = append(missing, n)
+		}
+	}
+	return picked, missing
+}
+
+// installComponent downloads the release zip, copies only the wanted DLLs (flat) into
+// Larp/bin/<Dir> and records the version. Nothing else from the archive is kept.
+func installComponent(ctx context.Context, c *http.Client, root, larpDir string, comp Component, rel *Release, a *Asset, prog Progress) error {
+	tmp, err := os.CreateTemp(root, ".larp-comp-*.zip")
+	if err != nil {
+		return kerr("err_cannot_write_dir", root, err.Error())
+	}
+	name := tmp.Name()
+	tmp.Close()
+	defer os.Remove(name)
+	if err := download(ctx, c, a, name, prog); err != nil {
+		return err
+	}
+	zr, err := zip.OpenReader(name)
+	if err != nil {
+		return kerr("err_bad_archive", err.Error())
+	}
+	defer zr.Close()
+	picked, missing := pickZipFiles(zr.File, comp.Files)
+	if len(missing) > 0 {
+		return kerr("err_comp_missing", strings.Join(missing, ", "))
+	}
+	dir := componentPath(larpDir, comp)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return kerr("err_cannot_write_dir", dir, err.Error())
+	}
+	var temps []string
+	cleanup := func() {
+		for _, t := range temps {
+			os.Remove(t)
+		}
+	}
+	for _, n := range comp.Files {
+		src, err := picked[n].Open()
+		if err != nil {
+			cleanup()
+			return kerr("err_bad_archive", err.Error())
+		}
+		tp := filepath.Join(dir, "."+n+".tmp")
+		dst, err := os.Create(tp)
+		if err != nil {
+			src.Close()
+			cleanup()
+			return kerr("err_comp_write", n, err.Error())
+		}
+		temps = append(temps, tp)
+		_, err = io.Copy(dst, io.LimitReader(src, 512<<20))
+		src.Close()
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			cleanup()
+			return kerr("err_comp_write", n, err.Error())
+		}
+	}
+	os.Remove(filepath.Join(dir, compVersionFile)) // not "current" while files are being swapped
+	for i, n := range comp.Files {
+		if err := os.Rename(temps[i], filepath.Join(dir, n)); err != nil {
+			cleanup()
+			return kerr("err_comp_write", n, err.Error())
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, compVersionFile), []byte(rel.Tag), 0o644); err != nil {
+		return kerr("err_comp_write", compVersionFile, err.Error())
+	}
+	return nil
+}
+
+// removeComponent deletes the DLLs and the version file this launcher installed (nothing else).
+func removeComponent(larpDir string, c Component) error {
+	dir := componentPath(larpDir, c)
+	var first error
+	for _, f := range append(append([]string{}, c.Files...), compVersionFile) {
+		if err := os.Remove(filepath.Join(dir, f)); err != nil && !os.IsNotExist(err) && first == nil {
+			first = err
+		}
+	}
+	_ = os.Remove(dir) // only succeeds when empty
+	return first
 }

@@ -104,12 +104,37 @@ var table = map[string][4]string{
 	"gpu_unknown":    {"unknown", "ismeretlen", "unbekannt", "nieznany"},
 	"gpu_auto":       {"AUTO", "AUTO", "AUTO", "AUTO"},
 	"st_variant_sub": {"The selected GPU variant differs from the installed build.", "A kiválasztott videókártya-változat eltér a telepített buildtől.", "Die gewählte GPU-Variante weicht vom installierten Build ab.", "Wybrany wariant GPU różni się od zainstalowanej wersji."},
-	"dlg_variant": {
-		"The installed build is for %s, but your GPU setting selects %s.\n\nYes: install the %s FULL package now\nNo: keep the installed build and keep updating the %s version",
-		"A telepített build %s kártyához való, de a videókártya-beállítás %s.\n\nIgen: a(z) %s FULL csomag telepítése most\nNem: a telepített build megtartása, a frissítések a(z) %s változathoz",
-		"Der installierte Build ist für %s, aber die GPU-Einstellung wählt %s.\n\nJa: %s-FULL-Paket jetzt installieren\nNein: installierten Build behalten und weiter die %s-Version aktualisieren",
-		"Zainstalowana wersja jest dla %s, ale ustawienie GPU wybiera %s.\n\nTak: zainstaluj teraz pakiet %s FULL\nNie: zachowaj zainstalowaną wersję i aktualizuj ją dalej jako %s",
+	"dlg_gpu_manual": {
+		"You changed the GPU setting to %s.\n\nThis downloads and installs the %s FULL package and replaces the installed %s build.\n\nInstall it now?",
+		"A videókártya-beállítást erre módosítottad: %s.\n\nEz letölti és telepíti a(z) %s FULL csomagot, és lecseréli a telepített %s buildet.\n\nTelepítsem most?",
+		"Du hast die GPU-Einstellung auf %s geändert.\n\nDadurch wird das %s-FULL-Paket heruntergeladen und installiert und der installierte %s-Build ersetzt.\n\nJetzt installieren?",
+		"Zmieniono ustawienie GPU na %s.\n\nSpowoduje to pobranie i instalację pakietu %s FULL oraz zastąpienie zainstalowanej wersji %s.\n\nZainstalować teraz?",
 	},
+
+	// ---- add-ons tab (Streamline / MFG Unlocker)
+	"tab_addons":          {"ADD-ONS", "KIEGÉSZÍTŐK", "ZUSÄTZE", "DODATKI"},
+	"lbl_addons":          {"OPTIONAL COMPONENTS", "OPCIONÁLIS KOMPONENSEK", "OPTIONALE KOMPONENTEN", "OPCJONALNE KOMPONENTY"},
+	"comp_installed":      {"Installed: %s", "Telepítve: %s", "Installiert: %s", "Zainstalowano: %s"},
+	"comp_not_inst":       {"Not installed", "Nincs telepítve", "Nicht installiert", "Nie zainstalowano"},
+	"comp_note":           {"MFG Unlocker needs NVIDIA Streamline, so it is installed together with it. Updates are checked on every start.", "Az MFG Unlockerhez kell az NVIDIA Streamline, ezért azzal együtt települ. A frissítéseket minden indításkor ellenőrzi.", "MFG Unlocker benötigt NVIDIA Streamline und wird deshalb damit zusammen installiert. Updates werden bei jedem Start geprüft.", "MFG Unlocker wymaga NVIDIA Streamline, dlatego instaluje się razem z nim. Aktualizacje są sprawdzane przy każdym uruchomieniu."},
+	"comp_note2":          {"Unchecking an add-on removes its files from Larp/bin.", "Egy kiegészítő kipipálásának megszüntetése törli a fájljait a Larp/bin mappából.", "Das Abwählen eines Zusatzes löscht seine Dateien aus Larp/bin.", "Odznaczenie dodatku usuwa jego pliki z Larp/bin."},
+	"comp_installing":     {"Installing %s %s", "%s %s telepítése", "%s %s wird installiert", "Instalowanie %s %s"},
+	"comp_checking":       {"Checking %s…", "%s ellenőrzése…", "%s wird geprüft…", "Sprawdzanie %s…"},
+	"comp_extracting":     {"Copying files…", "Fájlok másolása…", "Dateien werden kopiert…", "Kopiowanie plików…"},
+	"dl_simple":           {"%s / %s  (%d%%)", "%s / %s  (%d%%)", "%s / %s  (%d%%)", "%s / %s  (%d%%)"},
+	"dl_simple_nototal":   {"%s downloaded", "%s letöltve", "%s heruntergeladen", "Pobrano %s"},
+	"note_comp_done":      {"Add-ons updated: %s", "Kiegészítők frissítve: %s", "Zusätze aktualisiert: %s", "Dodatki zaktualizowane: %s"},
+	"note_comp_failed":    {"%s failed: %s", "%s sikertelen: %s", "%s fehlgeschlagen: %s", "%s nie powiodło się: %s"},
+	"note_comp_remove":    {"Could not remove %s: %s", "%s eltávolítása sikertelen: %s", "%s konnte nicht entfernt werden: %s", "Nie udało się usunąć %s: %s"},
+	"err_comp_no_release": {"No release with a download found", "Nem található letölthető kiadás", "Keine Version mit Download gefunden", "Nie znaleziono wydania z plikiem do pobrania"},
+	"err_comp_missing":    {"Missing in the archive: %s", "Hiányzik az archívumból: %s", "Fehlt im Archiv: %s", "Brak w archiwum: %s"},
+	"err_comp_write":      {"Cannot write %s: %s", "Nem írható: %s (%s)", "%s kann nicht geschrieben werden: %s", "Nie można zapisać %s: %s"},
+	"err_comp_needs_sl":   {"NVIDIA Streamline is required first", "Előbb az NVIDIA Streamline szükséges", "NVIDIA Streamline wird zuerst benötigt", "Najpierw wymagany jest NVIDIA Streamline"},
+
+	// ---- launcher self-update at start
+	"st_launcher_check":    {"Checking for a launcher update…", "Launcher-frissítés keresése…", "Suche nach Launcher-Update…", "Sprawdzanie aktualizacji launchera…"},
+	"st_launcher_updating": {"Updating the launcher to %s", "A launcher frissítése: %s", "Launcher wird aktualisiert auf %s", "Aktualizacja launchera do %s"},
+	"st_launcher_restart":  {"Restarting the launcher…", "A launcher újraindul…", "Launcher wird neu gestartet…", "Ponowne uruchamianie launchera…"},
 
 	// ---- launcher tab
 	"lbl_language":       {"LANGUAGE", "NYELV", "SPRACHE", "JĘZYK"},
