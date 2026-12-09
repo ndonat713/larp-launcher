@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,15 +16,21 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultRepo = "gamingwithhomie/larp"
-	userAgent   = "LarpLauncher/1.0"
-	larpDirName = "Larp"
+	defaultRepo = "larpcity/larp"
+	// Old owner name: used as a fallback while the old name keeps working.
+	legacyRepo = "gamingwithhomie/larp"
+	// Default source of launcher self-updates.
+	defaultLauncherRepo = "ndonat713/larp-launcher"
+	userAgent           = "LarpLauncher/1.0"
+	larpDirName         = "Larp"
 )
 
 var apiBase = "https://api.github.com"
@@ -37,17 +42,34 @@ type Config struct {
 	Repo        string `json:"repo"`
 	FullAsset   string `json:"fullAsset"`   // regex matched against asset names
 	UpdateAsset string `json:"updateAsset"` // regex matched against asset names
-	// GitHub repo ("owner/name") whose releases carry the launcher itself. Empty = not set up yet.
+	// AMD packages (same idea as above, used when the AMD variant is selected).
+	FullAssetAmd   string `json:"fullAssetAmd"`
+	UpdateAssetAmd string `json:"updateAssetAmd"`
+	// GitHub repo ("owner/name") whose releases carry the launcher itself.
 	LauncherRepo string `json:"launcherRepo"`
+
+	// Variant is chosen at runtime (not read from launcher.json): "nvidia" (default) or "amd".
+	Variant string `json:"-"`
+}
+
+// variant returns "amd" or "nvidia" (anything else counts as nvidia).
+func (c Config) variant() string {
+	if c.Variant == "amd" {
+		return "amd"
+	}
+	return "nvidia"
 }
 
 func loadConfig(exeDir string) Config {
-	c := Config{Repo: defaultRepo}
+	c := Config{Repo: defaultRepo, LauncherRepo: defaultLauncherRepo}
 	if b, err := os.ReadFile(filepath.Join(exeDir, "launcher.json")); err == nil {
 		_ = json.Unmarshal(b, &c)
 	}
 	if strings.TrimSpace(c.Repo) == "" {
 		c.Repo = defaultRepo
+	}
+	if strings.TrimSpace(c.LauncherRepo) == "" {
+		c.LauncherRepo = defaultLauncherRepo
 	}
 	return c
 }
@@ -132,7 +154,11 @@ type Local struct {
 	HasVer bool
 	Ver    Version
 	Info   BuildInfo
+	// Variant of the installed build: "nvidia", "amd" or "" (unknown).
+	Variant string
 }
+
+var variantTitleRe = regexp.MustCompile(`(?i)\((nvidia|amd)\)`)
 
 func readLocal(larpDir string) Local {
 	var l Local
@@ -142,13 +168,23 @@ func readLocal(larpDir string) Local {
 	if b, err := os.ReadFile(filepath.Join(larpDir, "BUILD.txt")); err == nil {
 		l.Info = parseBuild(string(b))
 		l.Ver, l.HasVer = l.Info.Version, l.Info.HasVersion
+		if m := variantTitleRe.FindStringSubmatch(l.Info.Title); m != nil {
+			l.Variant = strings.ToLower(m[1])
+		}
+	}
+	// Marker written by the launcher after each install: "<tag>|<variant>".
+	marker := ""
+	if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
+		marker = strings.TrimSpace(string(b))
+	}
+	mTag, mVar, _ := strings.Cut(marker, "|")
+	if l.Variant == "" && (mVar == "nvidia" || mVar == "amd") {
+		l.Variant = mVar
 	}
 	// Fallback only when BUILD.txt is missing or has no version: marker written after installs.
 	if !l.HasVer {
-		if b, err := os.ReadFile(filepath.Join(larpDir, ".launcher-version")); err == nil {
-			if mv, ok := parseVersion(string(b)); ok {
-				l.Ver, l.HasVer = mv, true
-			}
+		if mv, ok := parseVersion(mTag); ok {
+			l.Ver, l.HasVer = mv, true
 		}
 	}
 	return l
@@ -180,26 +216,38 @@ func fetchReleases(ctx context.Context, c *http.Client, repo string) ([]Release,
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cannot reach GitHub: %w", err)
+		return nil, kerr("err_github_unreachable", err.Error())
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == 403 || resp.StatusCode == 429:
-		return nil, errors.New("GitHub rate limit reached, try again later")
+		return nil, kerr("err_rate_limit")
 	case resp.StatusCode != 200:
-		return nil, fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return nil, kerr("err_github_http", resp.StatusCode)
 	}
 	var rels []Release
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&rels); err != nil {
-		return nil, fmt.Errorf("bad response from GitHub: %w", err)
+		return nil, kerr("err_github_bad", err.Error())
 	}
 	return rels, nil
 }
 
+// fetchReleasesFor loads the releases of cfg.Repo; with the default repo it falls
+// back to the legacy owner name if the new one cannot be read.
+func fetchReleasesFor(ctx context.Context, c *http.Client, cfg Config) ([]Release, error) {
+	rels, err := fetchReleases(ctx, c, cfg.Repo)
+	if err != nil && cfg.Repo == defaultRepo {
+		if r2, err2 := fetchReleases(ctx, c, legacyRepo); err2 == nil {
+			return r2, nil
+		}
+	}
+	return rels, err
+}
+
 var (
-	badWords  = []string{"linux", "proton", "amd", "source", "tooling", "symbols", "pdb"}
+	badWords  = []string{"linux", "proton", "source", "tooling", "symbols", "pdb"}
 	updWords  = []string{"update", "patch", "delta", "upd"}
-	skipRelRe = regexp.MustCompile(`(?i)\b(amd|linux|proton|test)\b`)
+	skipRelRe = regexp.MustCompile(`(?i)\b(linux|proton|test)\b`)
 )
 
 func hasAny(s string, words ...string) bool {
@@ -213,10 +261,21 @@ func hasAny(s string, words ...string) bool {
 
 // chooseAsset picks the FULL or UPDATE zip of a release. launcher.json regexes
 // win over the built-in name heuristics.
+//
+// GPU variants: AMD packages carry "amd" in their name (larp-v1.2.1-windows-amd-FULL.zip).
+// For NVIDIA, packages named "nvidia" and packages without any vendor name
+// (larp-v1.2.1-windows-FULL.zip) are accepted, AMD packages are never used.
 func chooseAsset(r Release, kind string, cfg Config) *Asset {
+	v := cfg.variant()
 	pat := cfg.FullAsset
 	if kind == "update" {
 		pat = cfg.UpdateAsset
+	}
+	if v == "amd" {
+		pat = cfg.FullAssetAmd
+		if kind == "update" {
+			pat = cfg.UpdateAssetAmd
+		}
 	}
 	if strings.TrimSpace(pat) != "" {
 		re, err := regexp.Compile("(?i)" + pat)
@@ -235,6 +294,10 @@ func chooseAsset(r Release, kind string, cfg Config) *Asset {
 		a := &r.Assets[i]
 		n := strings.ToLower(a.Name)
 		if !strings.HasSuffix(n, ".zip") || hasAny(n, badWords...) {
+			continue
+		}
+		isAMD := strings.Contains(n, "amd")
+		if (v == "amd") != isAMD {
 			continue
 		}
 		isUpd := hasAny(n, updWords...)
@@ -264,18 +327,23 @@ func chooseAsset(r Release, kind string, cfg Config) *Asset {
 	return pick
 }
 
-// pickLatest returns the newest stable release (by version tag) that carries
-// the needed asset kind: "full" or "any" (full or update).
-func pickLatest(rels []Release, cfg Config, need string) (*Release, Version) {
-	var best *Release
-	var bv Version
+type relVer struct {
+	r *Release
+	v Version
+}
+
+// eligible returns the usable stable releases sorted by version (oldest first, one per
+// version). need: "full" = must carry a FULL package, "any" = FULL or UPDATE package.
+func eligible(rels []Release, cfg Config, need string) []relVer {
+	var out []relVer
+	seen := map[Version]bool{}
 	for i := range rels {
 		r := &rels[i]
 		if r.Draft || r.Prerelease {
 			continue
 		}
 		v, ok := parseVersion(r.Tag)
-		if !ok || skipRelRe.MatchString(r.Tag+" "+r.Name) {
+		if !ok || skipRelRe.MatchString(r.Tag+" "+r.Name) || seen[v] {
 			continue
 		}
 		hasFull := chooseAsset(*r, "full", cfg) != nil
@@ -283,37 +351,59 @@ func pickLatest(rels []Release, cfg Config, need string) (*Release, Version) {
 		if (need == "full" && !hasFull) || (need == "any" && !hasFull && !hasUpd) {
 			continue
 		}
-		if best == nil || bv.Less(v) {
-			best, bv = r, v
-		}
+		seen[v] = true
+		out = append(out, relVer{r, v})
 	}
-	return best, bv
+	sort.Slice(out, func(a, b int) bool { return out[a].v.Less(out[b].v) })
+	return out
+}
+
+// pickLatest returns the newest eligible release.
+func pickLatest(rels []Release, cfg Config, need string) (*Release, Version) {
+	all := eligible(rels, cfg, need)
+	if len(all) == 0 {
+		return nil, Version{}
+	}
+	return all[len(all)-1].r, all[len(all)-1].v
 }
 
 type Plan struct {
-	Kind    string // "none" | "full" | "update"
+	Kind    string // "full" | "update"
 	Release *Release
 	Asset   *Asset
 	Version Version
+	Variant string // "nvidia" | "amd"
+	// Fallback: an update step that has no UPDATE package and would use the FULL package.
+	Fallback bool
 }
 
-func makePlan(l Local, rels []Release, cfg Config) (Plan, error) {
+// makePlans returns the install steps. Fresh install: one step (newest FULL package).
+// Existing install: one UPDATE step per release newer than the installed version,
+// oldest first, so the game is updated version by version (not straight to the latest).
+// An empty result means "up to date".
+func makePlans(l Local, rels []Release, cfg Config) ([]Plan, error) {
 	if !l.HasVer {
 		r, v := pickLatest(rels, cfg, "full")
 		if r == nil {
-			return Plan{}, errors.New("no Windows FULL package found in the GitHub releases")
+			return nil, kerr("err_no_full", strings.ToUpper(cfg.variant()))
 		}
-		return Plan{"full", r, chooseAsset(*r, "full", cfg), v}, nil
+		return []Plan{{Kind: "full", Release: r, Asset: chooseAsset(*r, "full", cfg), Version: v, Variant: cfg.variant()}}, nil
 	}
-	r, v := pickLatest(rels, cfg, "any")
-	if r == nil || !l.Ver.Less(v) {
-		return Plan{Kind: "none", Version: l.Ver}, nil
+	var plans []Plan
+	for _, rv := range eligible(rels, cfg, "any") {
+		if !l.Ver.Less(rv.v) {
+			continue
+		}
+		a := chooseAsset(*rv.r, "update", cfg)
+		fallback := false
+		if a == nil { // release has no separate update package: FULL package (the UI asks first)
+			a, fallback = chooseAsset(*rv.r, "full", cfg), true
+		}
+		if a != nil {
+			plans = append(plans, Plan{Kind: "update", Release: rv.r, Asset: a, Version: rv.v, Variant: cfg.variant(), Fallback: fallback})
+		}
 	}
-	if a := chooseAsset(*r, "update", cfg); a != nil {
-		return Plan{"update", r, a, v}, nil
-	}
-	// Release has no separate update package: fall back to its FULL package.
-	return Plan{"update", r, chooseAsset(*r, "full", cfg), v}, nil
+	return plans, nil
 }
 
 // ---------------------------------------------------------------- download
@@ -352,11 +442,11 @@ func download(ctx context.Context, c *http.Client, a *Asset, dest string, prog P
 	req.Header.Set("Accept", "application/octet-stream")
 	resp, err := c.Do(req)
 	if err != nil {
-		return fmt.Errorf("download failed: %w", err)
+		return kerr("err_dl_failed", err.Error())
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+		return kerr("err_dl_http", resp.StatusCode)
 	}
 	total := resp.ContentLength
 	if total <= 0 {
@@ -373,14 +463,14 @@ func download(ctx context.Context, c *http.Client, a *Asset, dest string, prog P
 		err = cerr
 	}
 	if err != nil {
-		return fmt.Errorf("download interrupted: %w", err)
+		return kerr("err_dl_interrupted", err.Error())
 	}
 	if a.Size > 0 && n != a.Size {
-		return fmt.Errorf("download incomplete (%d of %d bytes)", n, a.Size)
+		return kerr("err_dl_incomplete", n, a.Size)
 	}
 	if d := strings.ToLower(a.Digest); strings.HasPrefix(d, "sha256:") {
 		if got := hex.EncodeToString(h.Sum(nil)); got != strings.TrimPrefix(d, "sha256:") {
-			return errors.New("checksum mismatch, the downloaded file is corrupt")
+			return kerr("err_checksum")
 		}
 	}
 	if prog != nil {
@@ -409,7 +499,7 @@ func isInside(base, target string) bool {
 func extractZip(zipPath, exeDir string, prog Progress) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("bad archive: %w", err)
+		return kerr("err_bad_archive", err.Error())
 	}
 	defer zr.Close()
 
@@ -425,7 +515,7 @@ func extractZip(zipPath, exeDir string, prog Progress) error {
 			continue
 		}
 		if strings.Contains(name, ":") || strings.HasPrefix(name, "/") || path.Clean(name) == ".." || strings.HasPrefix(path.Clean(name), "../") {
-			return fmt.Errorf("unsafe path in archive: %q", f.Name)
+			return kerr("err_unsafe_path", f.Name)
 		}
 		ents = append(ents, ent{f, name})
 	}
@@ -504,7 +594,7 @@ func extractZip(zipPath, exeDir string, prog Progress) error {
 		}
 		target := filepath.Join(larpDir, filepath.FromSlash(rel))
 		if !isInside(larpDir, target) {
-			return fmt.Errorf("unsafe path in archive: %q", e.f.Name)
+			return kerr("err_unsafe_path", e.f.Name)
 		}
 		if e.f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
@@ -554,7 +644,7 @@ func extractOne(it zipItem, add func(int64)) error {
 	tmp := it.target + ".larp-tmp"
 	dst, err := os.Create(tmp)
 	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", it.rel, err)
+		return kerr("err_cannot_write", it.rel, err.Error())
 	}
 	_, err = io.Copy(dst, io.TeeReader(src, writerFunc(func(n int) { add(int64(n)) })))
 	if cerr := dst.Close(); err == nil {
@@ -562,11 +652,11 @@ func extractOne(it zipItem, add func(int64)) error {
 	}
 	if err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("cannot write %s: %w", it.rel, err)
+		return kerr("err_cannot_write", it.rel, err.Error())
 	}
 	if err := os.Rename(tmp, it.target); err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("cannot replace %s (is the game still running?): %w", it.rel, err)
+		return kerr("err_cannot_replace", it.rel, err.Error())
 	}
 	return nil
 }
@@ -579,11 +669,11 @@ func (w writerFunc) Write(p []byte) (int, error) { w(len(p)); return len(p), nil
 // records the installed tag. phase is called with "download" then "extract".
 func installPlan(ctx context.Context, c *http.Client, exeDir string, p Plan, phase func(string), prog Progress) error {
 	if p.Asset == nil {
-		return errors.New("release has no usable package")
+		return kerr("err_no_package")
 	}
 	tmp, err := os.CreateTemp(exeDir, ".larp-download-*.zip")
 	if err != nil {
-		return fmt.Errorf("cannot write next to the launcher (%s): %w", exeDir, err)
+		return kerr("err_cannot_write_dir", exeDir, err.Error())
 	}
 	name := tmp.Name()
 	tmp.Close()
@@ -601,13 +691,15 @@ func installPlan(ctx context.Context, c *http.Client, exeDir string, p Plan, pha
 	if err := os.MkdirAll(larpDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(larpDir, ".launcher-version"), []byte(p.Release.Tag), 0o644)
+	return os.WriteFile(filepath.Join(larpDir, ".launcher-version"), []byte(p.Release.Tag+"|"+p.Variant), 0o644)
 }
 
 func cleanupTemp(exeDir string) {
-	m, _ := filepath.Glob(filepath.Join(exeDir, ".larp-download-*.zip"))
-	for _, f := range m {
-		os.Remove(f)
+	for _, pat := range []string{".larp-download-*.zip", ".larp-comp-*.zip"} {
+		m, _ := filepath.Glob(filepath.Join(exeDir, pat))
+		for _, f := range m {
+			os.Remove(f)
+		}
 	}
 }
 
@@ -735,7 +827,7 @@ func findSeriesCmd(larpDir, series string) string {
 
 // ---------------------------------------------------------------- launcher self-update
 
-var launcherVersion = "1.0.0" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
+var launcherVersion = "1.1.2" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
 
 var launcherTagRe = regexp.MustCompile(`(\d{1,3}\.\d{1,4}\.\d{1,4})`)
 
@@ -779,7 +871,7 @@ func installLauncherUpdate(ctx context.Context, c *http.Client, exePath string, 
 	dir := filepath.Dir(exePath)
 	tmp, err := os.CreateTemp(dir, ".launcher-dl-*")
 	if err != nil {
-		return fmt.Errorf("cannot write next to the launcher: %w", err)
+		return kerr("err_cannot_write_dir", dir, err.Error())
 	}
 	name := tmp.Name()
 	tmp.Close()
@@ -799,12 +891,12 @@ func installLauncherUpdate(ctx context.Context, c *http.Client, exePath string, 
 	os.Remove(old)
 	if err := os.Rename(exePath, old); err != nil {
 		os.Remove(newPath)
-		return fmt.Errorf("cannot replace the launcher: %w", err)
+		return kerr("err_launcher_replace", err.Error())
 	}
 	if err := os.Rename(newPath, exePath); err != nil {
 		_ = os.Rename(old, exePath)
 		os.Remove(newPath)
-		return fmt.Errorf("cannot replace the launcher: %w", err)
+		return kerr("err_launcher_replace", err.Error())
 	}
 	return nil
 }
@@ -812,7 +904,7 @@ func installLauncherUpdate(ctx context.Context, c *http.Client, exePath string, 
 func extractExeFromZip(zipPath, dest string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("bad archive: %w", err)
+		return kerr("err_bad_archive", err.Error())
 	}
 	defer zr.Close()
 	var pick *zip.File
@@ -826,7 +918,7 @@ func extractExeFromZip(zipPath, dest string) error {
 		}
 	}
 	if pick == nil {
-		return errors.New("no .exe found in the launcher archive")
+		return kerr("err_no_exe_in_zip")
 	}
 	src, err := pick.Open()
 	if err != nil {
@@ -845,4 +937,294 @@ func extractExeFromZip(zipPath, dest string) error {
 		os.Remove(dest)
 	}
 	return err
+}
+
+// variantDecision says what to do when the installed build's GPU variant differs from
+// the wanted one: "none" (nothing to do), "ask" (pref is auto) or "switch" (the user chose
+// the vendor explicitly: install that build, even if it is older). The caller only asks the
+// user when the change was made by hand; on start-up both mean "install the wanted build".
+func variantDecision(localVariant, want, pref string) string {
+	if localVariant == "" || localVariant == want {
+		return "none"
+	}
+	if pref == "auto" {
+		return "ask"
+	}
+	return "switch"
+}
+
+// ---------------------------------------------------------------- GPU preference
+
+var gpuPref atomic.Value // "auto" | "nvidia" | "amd"
+
+func init() { gpuPref.Store("auto") }
+
+func setGPUPref(v string) {
+	if v != "nvidia" && v != "amd" {
+		v = "auto"
+	}
+	gpuPref.Store(v)
+}
+
+func getGPUPref() string { return gpuPref.Load().(string) }
+
+// effectiveVariant: the user's choice, or the detected GPU ("amd"/"nvidia"/"" = unknown -> nvidia).
+func effectiveVariant(detected string) string {
+	switch p := getGPUPref(); p {
+	case "nvidia", "amd":
+		return p
+	}
+	if detected == "amd" {
+		return "amd"
+	}
+	return "nvidia"
+}
+
+// gpuFromAdapters decides from a list of adapter descriptions / hardware ids.
+// NVIDIA wins when both are present (laptops with an AMD iGPU and an NVIDIA dGPU).
+func gpuFromAdapters(items []string) string {
+	nv, amd := false, false
+	for _, it := range items {
+		u := strings.ToUpper(it)
+		switch {
+		case strings.Contains(u, "VEN_10DE") || strings.Contains(u, "NVIDIA") || strings.Contains(u, "GEFORCE"):
+			nv = true
+		case strings.Contains(u, "VEN_1002") || strings.Contains(u, "RADEON") || strings.Contains(u, "AMD"):
+			amd = true
+		}
+	}
+	switch {
+	case nv:
+		return "nvidia"
+	case amd:
+		return "amd"
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------- optional add-ons
+// NVIDIA Streamline and MFG Unlocker: each is a DLL set copied to Larp/bin/<Dir>.
+// The installed version is stored in Larp/bin/<Dir>/version.txt (the DLLs carry none).
+
+type Component struct {
+	ID      string
+	Name    string
+	Repo    string
+	Dir     string   // folder below Larp/bin
+	Files   []string // DLLs to take from the archive (searched in every sub folder, copied flat)
+	AssetRe *regexp.Regexp
+}
+
+var componentList = []Component{
+	{ID: "streamline", Name: "NVIDIA Streamline", Repo: "NVIDIA-RTX/Streamline", Dir: "streamline",
+		Files:   []string{"sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"},
+		AssetRe: regexp.MustCompile(`(?i)^streamline-sdk.*\.zip$`)},
+	{ID: "mfg", Name: "MFG Unlocker", Repo: "dashdogy/MFG-Unlocker", Dir: "mfg",
+		Files:   []string{"MFGUnlocker.dll"},
+		AssetRe: regexp.MustCompile(`(?i)^mfgunlocker.*\.zip$`)},
+}
+
+const compVersionFile = "version.txt"
+
+var compWant [2]atomic.Bool // index = position in componentList
+
+func setCompWanted(i int, v bool) { compWant[i].Store(v) }
+func getCompWanted(i int) bool    { return compWant[i].Load() }
+
+func componentPath(larpDir string, c Component) string {
+	return filepath.Join(larpDir, "bin", c.Dir)
+}
+
+func readComponentVersion(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, compVersionFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(string(b), "\ufeff"))
+}
+
+func componentFilesPresent(dir string, c Component) bool {
+	for _, f := range c.Files {
+		if st, err := os.Stat(filepath.Join(dir, f)); err != nil || st.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// latestComponent picks the newest non-draft, non-prerelease release that has a matching zip.
+func latestComponent(rels []Release, c Component) (*Release, Version, *Asset) {
+	var best *Release
+	var bv Version
+	var ba *Asset
+	for i := range rels {
+		r := &rels[i]
+		if r.Draft || r.Prerelease {
+			continue
+		}
+		v, ok := parseVersion(launcherTagRe.FindString(r.Tag))
+		if !ok {
+			continue
+		}
+		var as *Asset
+		for j := range r.Assets {
+			if c.AssetRe.MatchString(r.Assets[j].Name) {
+				as = &r.Assets[j]
+				break
+			}
+		}
+		if as == nil {
+			for j := range r.Assets { // lenient fallback: any zip that names the component
+				n := strings.ToLower(r.Assets[j].Name)
+				if strings.HasSuffix(n, ".zip") && strings.Contains(n, c.ID) {
+					as = &r.Assets[j]
+					break
+				}
+			}
+		}
+		if as == nil {
+			continue
+		}
+		if best == nil || bv.Less(v) {
+			best, bv, ba = r, v, as
+		}
+	}
+	return best, bv, ba
+}
+
+func componentNeedsUpdate(installed string, latest Version) bool {
+	if installed == "" {
+		return true
+	}
+	iv, ok := parseVersion(launcherTagRe.FindString(installed))
+	if !ok {
+		return installed != latest.String()
+	}
+	return iv.Less(latest)
+}
+
+// zipScore ranks candidate paths of the same DLL: production x64 builds beat development/debug/x86 ones.
+func zipScore(name string) int {
+	p := "/" + strings.ToLower(strings.ReplaceAll(name, "\\", "/"))
+	s := 0
+	for _, w := range []string{"/development/", "/debug/", "/dev/"} {
+		if strings.Contains(p, w) {
+			s += 100
+		}
+	}
+	if strings.Contains(p, "x86") || strings.Contains(p, "win32") {
+		s += 200
+	}
+	if !strings.Contains(p, "x64") {
+		s += 10
+	}
+	return s*10000 + len(p)
+}
+
+// pickZipFiles finds each wanted file anywhere in the archive (the best-ranked one per name).
+func pickZipFiles(files []*zip.File, names []string) (map[string]*zip.File, []string) {
+	picked := map[string]*zip.File{}
+	for _, want := range names {
+		for _, f := range files {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
+			if !strings.EqualFold(base, want) {
+				continue
+			}
+			if cur, ok := picked[want]; !ok || zipScore(f.Name) < zipScore(cur.Name) {
+				picked[want] = f
+			}
+		}
+	}
+	var missing []string
+	for _, n := range names {
+		if _, ok := picked[n]; !ok {
+			missing = append(missing, n)
+		}
+	}
+	return picked, missing
+}
+
+// installComponent downloads the release zip, copies only the wanted DLLs (flat) into
+// Larp/bin/<Dir> and records the version. Nothing else from the archive is kept.
+func installComponent(ctx context.Context, c *http.Client, root, larpDir string, comp Component, rel *Release, a *Asset, prog Progress) error {
+	tmp, err := os.CreateTemp(root, ".larp-comp-*.zip")
+	if err != nil {
+		return kerr("err_cannot_write_dir", root, err.Error())
+	}
+	name := tmp.Name()
+	tmp.Close()
+	defer os.Remove(name)
+	if err := download(ctx, c, a, name, prog); err != nil {
+		return err
+	}
+	zr, err := zip.OpenReader(name)
+	if err != nil {
+		return kerr("err_bad_archive", err.Error())
+	}
+	defer zr.Close()
+	picked, missing := pickZipFiles(zr.File, comp.Files)
+	if len(missing) > 0 {
+		return kerr("err_comp_missing", strings.Join(missing, ", "))
+	}
+	dir := componentPath(larpDir, comp)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return kerr("err_cannot_write_dir", dir, err.Error())
+	}
+	var temps []string
+	cleanup := func() {
+		for _, t := range temps {
+			os.Remove(t)
+		}
+	}
+	for _, n := range comp.Files {
+		src, err := picked[n].Open()
+		if err != nil {
+			cleanup()
+			return kerr("err_bad_archive", err.Error())
+		}
+		tp := filepath.Join(dir, "."+n+".tmp")
+		dst, err := os.Create(tp)
+		if err != nil {
+			src.Close()
+			cleanup()
+			return kerr("err_comp_write", n, err.Error())
+		}
+		temps = append(temps, tp)
+		_, err = io.Copy(dst, io.LimitReader(src, 512<<20))
+		src.Close()
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			cleanup()
+			return kerr("err_comp_write", n, err.Error())
+		}
+	}
+	os.Remove(filepath.Join(dir, compVersionFile)) // not "current" while files are being swapped
+	for i, n := range comp.Files {
+		if err := os.Rename(temps[i], filepath.Join(dir, n)); err != nil {
+			cleanup()
+			return kerr("err_comp_write", n, err.Error())
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, compVersionFile), []byte(rel.Tag), 0o644); err != nil {
+		return kerr("err_comp_write", compVersionFile, err.Error())
+	}
+	return nil
+}
+
+// removeComponent deletes the DLLs and the version file this launcher installed (nothing else).
+func removeComponent(larpDir string, c Component) error {
+	dir := componentPath(larpDir, c)
+	var first error
+	for _, f := range append(append([]string{}, c.Files...), compVersionFile) {
+		if err := os.Remove(filepath.Join(dir, f)); err != nil && !os.IsNotExist(err) && first == nil {
+			first = err
+		}
+	}
+	_ = os.Remove(dir) // only succeeds when empty
+	return first
 }
