@@ -584,7 +584,7 @@ func TestConfigDefaults(t *testing.T) {
 	if c.Repo != "larpcity/larp" || c.LauncherRepo != "ndonat713/larp-launcher" {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if launcherVersion != "1.1.2" {
+	if launcherVersion != "1.1.4" {
 		t.Fatalf("launcher version %s", launcherVersion)
 	}
 }
@@ -685,5 +685,40 @@ func TestComponents(t *testing.T) {
 	}
 	if _, err := os.Stat(md); err == nil {
 		t.Fatal("empty folder should be removed")
+	}
+}
+
+// v1.3.0 of larpcity/larp: the release NAME mentions Linux, the assets use the new naming.
+func TestRelease130(t *testing.T) {
+	rels := []Release{
+		{Tag: "v1.3.0", Name: "LarpCity v1.3.0 - NVIDIA, AMD and Linux", Assets: []Asset{
+			{Name: "larp-v1.3.0-windows-FULL.zip"}, {Name: "larp-v1.3.0-windows-UPDATE.zip"},
+			{Name: "larp-v1.3.0-amd-windows-amd-FULL.zip"}, {Name: "larp-v1.3.0-amd-windows-amd-UPDATE.zip"},
+			{Name: "larp-v1.3.0-linux-linux-FULL.zip"}, {Name: "larp-v1.3.0-linux-linux-UPDATE.zip"},
+			{Name: "larp.exe"}}},
+		{Tag: "v1.2.2", Name: "LARP v1.2.2", Assets: []Asset{{Name: "larp-v1.2.2-windows-FULL.zip"}, {Name: "larp-v1.2.2-windows-UPDATE.zip"}}},
+		{Tag: "v1.2.6-linux-rc.2", Name: "linux rc", Assets: []Asset{{Name: "larp-v1.2.6-linux-FULL.zip"}}},
+	}
+	for _, c := range []struct{ variant, full, upd string }{
+		{"nvidia", "larp-v1.3.0-windows-FULL.zip", "larp-v1.3.0-windows-UPDATE.zip"},
+		{"amd", "larp-v1.3.0-amd-windows-amd-FULL.zip", "larp-v1.3.0-amd-windows-amd-UPDATE.zip"},
+	} {
+		cfg := Config{Variant: c.variant}
+		r, v := pickLatest(rels, cfg, "any")
+		if r == nil || v.String() != "v1.3.0" {
+			t.Fatalf("%s: latest = %v %v", c.variant, r, v)
+		}
+		if a := chooseAsset(*r, "full", cfg); a == nil || a.Name != c.full {
+			t.Fatalf("%s: full asset %v", c.variant, a)
+		}
+		if a := chooseAsset(*r, "update", cfg); a == nil || a.Name != c.upd {
+			t.Fatalf("%s: update asset %v", c.variant, a)
+		}
+	}
+	// 1.2.2 -> 1.3.0 is found as an update step for NVIDIA.
+	l := Local{Ver: Version{1, 2, 2}, HasVer: true, Variant: "nvidia"}
+	plans, err := makePlans(l, rels, Config{Variant: "nvidia"})
+	if err != nil || len(plans) != 1 || plans[0].Version.String() != "v1.3.0" || plans[0].Kind != "update" {
+		t.Fatalf("plans: %v %v", plans, err)
 	}
 }

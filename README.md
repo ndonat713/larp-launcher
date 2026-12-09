@@ -33,7 +33,7 @@ A small Windows launcher for [LARP](https://github.com/larpcity/larp) with a Roc
 | --- | --- |
 | **HOME** | Status, download progress, **PLAY** button |
 | **SETTINGS** | **Series X / Series S**, **GPU** (Auto / NVIDIA / AMD), **Skip intro**, **Debug**, **Game folder**, **Check for updates** |
-| **LAUNCHER** | Launcher version, launcher self-update from GitHub, **language** (English / Magyar / Deutsch / Polski) |
+| **LAUNCHER** | Launcher version, launcher self-update from GitHub, **language** (English / Magyar / Deutsch / Polski), **Defender exclusion** button |
 | **ADD-ONS** | Optional **NVIDIA Streamline** and **MFG Unlocker** (see *Add-ons* below) |
 
 ### GPU variants (NVIDIA / AMD)
@@ -50,6 +50,15 @@ Releases can contain packages for both vendors:
 - **First start:** the detected GPU vendor is used right away (no question asked). You can change it later in **SETTINGS → GPU**.
 - **Start-up:** if the installed build belongs to the other vendor than the detected (or chosen) one, the matching package is installed automatically, without a question.
 - **Switching by hand:** if you change the vendor in **SETTINGS → GPU**, the launcher always asks for confirmation (also when it was **Auto** before) and then installs that vendor's FULL package, even if its newest build is older than the version you have now. Answer *No* and the previous setting is restored.
+
+### Windows Defender
+
+Windows Defender may report the game package downloaded from the official GitHub releases as a virus and delete the zip while it is downloaded (the extracted files are not flagged). To avoid this, the launcher can add its own folder to the **Windows Defender exclusions**:
+
+- Before the **first download** it asks once whether to add the folder (default answer: No). Windows then asks for administrator confirmation (UAC).
+- Later, use **LAUNCHER → Add folder to Defender exclusions** at any time.
+- The folder is the one the launcher exe runs from. Only do this if you trust the download source ([larpcity/larp](https://github.com/larpcity/larp/releases)): Defender will not scan that folder any more.
+- If Defender is turned off or managed by another antivirus, the exclusion cannot be added and the launcher shows the error. The result is remembered in `launcher-settings.txt` (`defender=0|1|2`: not asked / added / declined).
 
 ### Add-ons (optional)
 
@@ -120,7 +129,7 @@ Requires [Go](https://go.dev/dl/) 1.24 or newer.
 
 ```powershell
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.2" -o LarpLauncher.exe .
+go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.4" -o LarpLauncher.exe .
 go test ./...
 ```
 
@@ -154,7 +163,7 @@ Egy kis Windows indító a [LARP](https://github.com/larpcity/larp)-hoz, Rocksta
 | --- | --- |
 | **HOME** | Állapot, letöltési haladás, **PLAY** gomb |
 | **SETTINGS** | **Series X / Series S**, **GPU** (Auto / NVIDIA / AMD), **Skip intro**, **Debug**, **Game folder**, **Check for updates** |
-| **LAUNCHER** | A launcher verziója, önfrissítés GitHubról, **nyelv** (English / Magyar / Deutsch / Polski) |
+| **LAUNCHER** | A launcher verziója, önfrissítés GitHubról, **nyelv** (English / Magyar / Deutsch / Polski), **Defender-kivétel** gomb |
 | **ADD-ONS** | Opcionális **NVIDIA Streamline** és **MFG Unlocker** (lásd lent: *Kiegészítők*) |
 
 ### Videókártya-változatok (NVIDIA / AMD)
@@ -171,6 +180,15 @@ A release-ek mindkét gyártóhoz tartalmazhatnak csomagot:
 - **Első indítás:** egyből az észlelt videókártya-gyártót használja (nem kérdez rá). Később a **SETTINGS → GPU** résznél módosítható.
 - **Indításkor:** ha a telepített build a másik gyártóhoz tartozik, mint az észlelt (vagy választott), a megfelelő csomagot kérdés nélkül, automatikusan telepíti.
 - **Kézi váltás:** ha a **SETTINGS → GPU** résznél módosítod a gyártót, mindig megerősítést kér (akkor is, ha előtte **Auto** volt), és csak igen esetén telepíti az adott gyártó FULL csomagját, akkor is, ha annak legújabb buildje régebbi, mint a jelenlegi verzió. *Nem* válasz esetén visszaáll az előző beállítás.
+
+### Windows Defender
+
+A Windows Defender a hivatalos GitHub releases-ből letöltött játékcsomagot vírusnak jelezheti, és letöltés közben törölheti a zipet (a kicsomagolt fájlokat nem jelzi). Ennek elkerülésére a launcher hozzá tudja adni a saját mappáját a **Windows Defender kivételeihez**:
+
+- Az **első letöltés** előtt egyszer rákérdez, hogy hozzáadja-e a mappát (az alapértelmezett válasz: Nem). Ezután a Windows rendszergazdai megerősítést kér (UAC).
+- Később bármikor használható a **LAUNCHER → Add folder to Defender exclusions** gomb.
+- A mappa az, ahonnan a launcher exe fut. Csak akkor tedd, ha megbízol a letöltés forrásában ([larpcity/larp](https://github.com/larpcity/larp/releases)): a Defender ezt a mappát többé nem vizsgálja.
+- Ha a Defender ki van kapcsolva, vagy másik vírusirtó kezeli, a kivétel nem adható hozzá, és a launcher kiírja a hibát. Az eredményt a `launcher-settings.txt` jegyzi meg (`defender=0|1|2`: nem kérdezte / hozzáadva / elutasítva).
 
 ### Kiegészítők (opcionális)
 
@@ -241,7 +259,7 @@ Csak a `v1.1.11` formátumú tagekkel ellátott stabil release-eket veszi figyel
 
 ```powershell
 $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.2" -o LarpLauncher.exe .
+go build -trimpath -ldflags "-H=windowsgui -s -w -X main.launcherVersion=1.1.4" -o LarpLauncher.exe .
 go test ./...
 ```
 

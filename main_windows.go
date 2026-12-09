@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
 	"net"
@@ -15,10 +16,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -91,6 +94,9 @@ var (
 	pSHBrowseForFolder   = shell32.NewProc("SHBrowseForFolderW")
 	pSHGetPathFromIDList = shell32.NewProc("SHGetPathFromIDListW")
 	pShellExecute        = shell32.NewProc("ShellExecuteW")
+	pShellExecuteEx      = shell32.NewProc("ShellExecuteExW")
+	pWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
+	pGetExitCodeProcess  = kernel32.NewProc("GetExitCodeProcess")
 	pCoInitializeEx      = ole32.NewProc("CoInitializeEx")
 	pCoTaskMemFree       = ole32.NewProc("CoTaskMemFree")
 	pGetModuleHandle     = kernel32.NewProc("GetModuleHandleW")
@@ -252,7 +258,7 @@ type state struct {
 
 type layout struct {
 	W, H, heroH int32
-	btn         [23]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl), 17-19 GPU auto/nvidia/amd, 20 tab Add-ons, 21 Streamline checkbox, 22 MFG Unlocker checkbox
+	btn         [24]rc // 0 play, 1 game folder, 2 check updates, 3 minimize, 4 close, 5 Series X, 6 Series S, 7 tab Home, 8 tab Settings, 9 skip-intro checkbox, 10 debug checkbox, 11 tab Launcher, 12 launcher update button, 13-16 language buttons (en, hu, de, pl), 17-19 GPU auto/nvidia/amd, 20 tab Add-ons, 21 Streamline checkbox, 22 MFG Unlocker checkbox, 23 Defender exclusion button (Launcher tab)
 }
 
 type fonts struct{ title, tag, h1, body, small, btn, btnS, tbar, tbarB uintptr }
@@ -622,6 +628,7 @@ func (a *app) drawPanel(hdc uintptr, st state) {
 			lbl = tr("btn_update_to", st.lAvail)
 		}
 		a.button(hdc, 12, lbl, a.f.tbarB, enabled && !st.lBusy, false)
+		a.button(hdc, 23, tr("btn_defender"), a.f.tbarB, enabled && !st.lBusy, false)
 		// language selector (always enabled)
 		a.text(hdc, tr("lbl_language"), a.f.tbarB, colDim, rc{a.lay.btn[13].l, hy + a.sc(22), a.lay.btn[13].l + a.sc(260), hy + a.sc(42)}, dtLeft|dtSingle|dtNoClip, a.sc(2))
 		for k, l := range langs {
@@ -804,7 +811,7 @@ func (a *app) visible(i int) bool {
 		return a.tab == 0
 	case 1, 2, 5, 6, 9, 10, 17, 18, 19:
 		return a.tab == 1
-	case 12, 13, 14, 15, 16:
+	case 12, 13, 14, 15, 16, 23:
 		return a.tab == 2
 	case 21, 22:
 		return a.tab == 3
@@ -914,6 +921,11 @@ func (a *app) click(i int) {
 			return
 		}
 		a.toggleComponent(i-21, st)
+	case 23:
+		if !idle || st.lBusy {
+			return
+		}
+		a.defenderFromButton()
 	case 13, 14, 15, 16:
 		setLang(langs[i-13].Code)
 		saveSettings(a.exeDir, st.series, st.skipIntro, st.debug)
@@ -1211,6 +1223,10 @@ func loadSettings(exeDir string) (series string, skipIntro, debug bool, lang, gp
 			setCompWanted(0, v == "1" || strings.EqualFold(v, "true"))
 		case "mfg":
 			setCompWanted(1, v == "1" || strings.EqualFold(v, "true"))
+		case "defender":
+			if n, err := strconv.Atoi(v); err == nil {
+				setDefenderState(n)
+			}
 		}
 	}
 	return
@@ -1224,7 +1240,7 @@ func saveSettings(exeDir, series string, skipIntro, debug bool) {
 		return "0"
 	}
 	_ = os.WriteFile(filepath.Join(exeDir, "launcher-settings.txt"),
-		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\ngpu="+getGPUPref()+"\r\nstreamline="+b2s(getCompWanted(0))+"\r\nmfg="+b2s(getCompWanted(1))+"\r\n"), 0o644)
+		[]byte("series="+series+"\r\nskipIntro="+b2s(skipIntro)+"\r\ndebug="+b2s(debug)+"\r\nlang="+getLang()+"\r\ngpu="+getGPUPref()+"\r\nstreamline="+b2s(getCompWanted(0))+"\r\nmfg="+b2s(getCompWanted(1))+"\r\ndefender="+strconv.Itoa(getDefenderState())+"\r\n"), 0o644)
 }
 
 func (a *app) checkLauncher() {
@@ -1405,6 +1421,12 @@ func (a *app) pipeline(mode runMode) {
 		plans = nil
 	}
 
+	defNote := ""
+	if len(plans) > 0 && getDefenderState() == 0 {
+		// Before anything is downloaded: Defender may delete the package while it is written.
+		defNote = a.offerDefender()
+	}
+
 	title := tr("st_ready")
 	if len(plans) > 0 {
 		// Step by step: every version after the installed one, oldest first.
@@ -1449,6 +1471,13 @@ func (a *app) pipeline(mode runMode) {
 		note = tr("st_uptodate")
 	}
 
+	if defNote != "" {
+		if note == "" {
+			note = defNote
+		} else {
+			note += " · " + defNote
+		}
+	}
 	if changed, fails := a.syncComponents(); len(changed)+len(fails) > 0 {
 		extra := strings.Join(fails, " · ")
 		if extra == "" {
@@ -1626,6 +1655,114 @@ func (a *app) toggleComponent(k int, st state) {
 	} else {
 		a.refresh()
 	}
+}
+
+// runElevatedPowerShell runs a script in an elevated (UAC) PowerShell and returns its exit code.
+func runElevatedPowerShell(owner uintptr, script string) (uint32, error) {
+	u := utf16.Encode([]rune(script))
+	buf := make([]byte, 0, len(u)*2)
+	for _, c := range u {
+		buf = append(buf, byte(c), byte(c>>8))
+	}
+	params := "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + base64.StdEncoding.EncodeToString(buf)
+	type shellExecInfo struct {
+		cbSize         uint32
+		fMask          uint32
+		hwnd           uintptr
+		lpVerb         *uint16
+		lpFile         *uint16
+		lpParameters   *uint16
+		lpDirectory    *uint16
+		nShow          int32
+		hInstApp       uintptr
+		lpIDList       uintptr
+		lpClass        *uint16
+		hkeyClass      uintptr
+		dwHotKey       uint32
+		hIconOrMonitor uintptr
+		hProcess       uintptr
+	}
+	sei := shellExecInfo{fMask: 0x40, hwnd: owner, lpVerb: u16("runas"), lpFile: u16("powershell.exe"), lpParameters: u16(params)} // SEE_MASK_NOCLOSEPROCESS, SW_HIDE
+	sei.cbSize = uint32(unsafe.Sizeof(sei))
+	r, _, e := pShellExecuteEx.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		if errno, ok := e.(syscall.Errno); ok && errno == 1223 { // ERROR_CANCELLED: UAC declined
+			return 0, kerr("err_defender_cancel")
+		}
+		return 0, kerr("err_defender_start", e.Error())
+	}
+	defer syscall.CloseHandle(syscall.Handle(sei.hProcess))
+	pWaitForSingleObject.Call(sei.hProcess, 120000)
+	var code uint32
+	pGetExitCodeProcess.Call(sei.hProcess, uintptr(unsafe.Pointer(&code)))
+	return code, nil
+}
+
+// defenderFolders: the folder the launcher runs from (plus the root when the exe sits inside Larp).
+func (a *app) defenderFolders() []string {
+	dirs := []string{a.exeDir}
+	if !strings.EqualFold(a.root, a.exeDir) {
+		dirs = append(dirs, a.root)
+	}
+	return dirs
+}
+
+// addDefenderExclusion adds the launcher folder to the Windows Defender exclusions (asks UAC).
+func (a *app) addDefenderExclusion() error {
+	var q []string
+	for _, d := range a.defenderFolders() {
+		q = append(q, "'"+strings.ReplaceAll(d, "'", "''")+"'")
+	}
+	script := "$ErrorActionPreference='Stop'; try { Add-MpPreference -ExclusionPath @(" + strings.Join(q, ",") + ") } catch { exit 1 }; exit 0"
+	code, err := runElevatedPowerShell(a.hwnd, script)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return kerr("err_defender_exit", int(code))
+	}
+	return nil
+}
+
+func (a *app) saveCurrentSettings() {
+	snap := a.snapshot()
+	saveSettings(a.exeDir, snap.series, snap.skipIntro, snap.debug)
+}
+
+// offerDefender asks once (before the first download) whether to add the exclusion. Returns a note on failure.
+func (a *app) offerDefender() string {
+	a.setStatus(tr("st_defender_ask"), "", -1)
+	if !a.askYesNoDef(tr("dlg_defender", strings.Join(a.defenderFolders(), "\n")), true) {
+		setDefenderState(2)
+		a.saveCurrentSettings()
+		return ""
+	}
+	a.setStatus(tr("st_defender_ask"), tr("st_defender_wait"), -1)
+	if err := a.addDefenderExclusion(); err != nil {
+		setDefenderState(2)
+		a.saveCurrentSettings()
+		return tr("defender_failed", errText(err))
+	}
+	setDefenderState(1)
+	a.saveCurrentSettings()
+	return ""
+}
+
+// defenderFromButton is the manual variant on the Launcher tab (no question, the click is the consent).
+func (a *app) defenderFromButton() {
+	a.update(func(s *state) { s.lBusy, s.lStatus = true, tr("st_defender_wait") })
+	go func() {
+		err := a.addDefenderExclusion()
+		if err == nil {
+			setDefenderState(1)
+			a.saveCurrentSettings()
+		}
+		msg := tr("defender_ok")
+		if err != nil {
+			msg = tr("defender_failed", errText(err))
+		}
+		a.update(func(s *state) { s.lBusy, s.lStatus = false, msg })
+	}()
 }
 
 func (a *app) install(p Plan, idx, n int) error {
@@ -1880,6 +2017,7 @@ func main() {
 	a.lay.btn[18] = rc{ax + gw + a.sc(7), gy, ax + 2*gw + a.sc(7), gy + a.sc(30)}
 	a.lay.btn[19] = rc{ax + 2*gw + a.sc(14), gy, ax + 3*gw + a.sc(14), gy + a.sc(30)}
 	lx1, lx2, lw2 := a.sc(560), a.sc(748), a.sc(180)
+	a.lay.btn[23] = rc{lx1, hero + a.sc(142), lx2 + lw2, hero + a.sc(142) + a.sc(40)}
 	a.lay.btn[13] = rc{lx1, row1, lx1 + lw2, row1 + a.sc(38)}
 	a.lay.btn[14] = rc{lx2, row1, lx2 + lw2, row1 + a.sc(38)}
 	a.lay.btn[15] = rc{lx1, row1 + a.sc(46), lx1 + lw2, row1 + a.sc(84)}

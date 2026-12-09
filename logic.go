@@ -248,6 +248,9 @@ var (
 	badWords  = []string{"linux", "proton", "source", "tooling", "symbols", "pdb"}
 	updWords  = []string{"update", "patch", "delta", "upd"}
 	skipRelRe = regexp.MustCompile(`(?i)\b(linux|proton|test)\b`)
+	// A release NAME may mention Linux next to Windows ("... NVIDIA, AMD and Linux"), so only
+	// proton / test in the name mark a non-Windows or test release; the tag keeps the full check.
+	skipNameRe = regexp.MustCompile(`(?i)\b(proton|test)\b`)
 )
 
 func hasAny(s string, words ...string) bool {
@@ -343,7 +346,7 @@ func eligible(rels []Release, cfg Config, need string) []relVer {
 			continue
 		}
 		v, ok := parseVersion(r.Tag)
-		if !ok || skipRelRe.MatchString(r.Tag+" "+r.Name) || seen[v] {
+		if !ok || skipRelRe.MatchString(r.Tag) || skipNameRe.MatchString(r.Name) || seen[v] {
 			continue
 		}
 		hasFull := chooseAsset(*r, "full", cfg) != nil
@@ -827,7 +830,7 @@ func findSeriesCmd(larpDir, series string) string {
 
 // ---------------------------------------------------------------- launcher self-update
 
-var launcherVersion = "1.1.2" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
+var launcherVersion = "1.1.4" // overridable: -ldflags "-X main.launcherVersion=1.0.1"
 
 var launcherTagRe = regexp.MustCompile(`(\d{1,3}\.\d{1,4}\.\d{1,4})`)
 
@@ -1228,3 +1231,16 @@ func removeComponent(larpDir string, c Component) error {
 	_ = os.Remove(dir) // only succeeds when empty
 	return first
 }
+
+// ---------------------------------------------------------------- Windows Defender exclusion state
+
+// 0 = never asked, 1 = exclusion added by the launcher, 2 = declined / failed (do not ask again on its own).
+var defenderState atomic.Int32
+
+func setDefenderState(v int) {
+	if v < 0 || v > 2 {
+		v = 0
+	}
+	defenderState.Store(int32(v))
+}
+func getDefenderState() int { return int(defenderState.Load()) }
